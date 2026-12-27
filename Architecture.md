@@ -1,0 +1,52 @@
+# Architecture
+
+## 基本方針
+
+普段のキー入力はアプリへそのまま素通しし、`Ctrl + J` が押されたときだけ直前のローマ字バッファを後置変換する。モード切替を持たないことで、シェル操作やモーダルエディタのキー操作と衝突させない。
+
+## モジュール構成
+
+| ターゲット | 役割 |
+| --- | --- |
+| `ImoCore` | `InputSessionEngine`, `RomajiBuffer`, `ClientStrategy`, `KanaKanjiConversionProvider` を持つ純粋ロジック層（IMK 非依存でテスト可能） |
+| `Imo` | InputMethodKit 本体。`ImoInputController`, `ImoEventMapper`, `TerminalEventPoster`, `CandidatePanel` を提供 |
+| `ImoCtl` | 登録・診断・E2E 検証 CLI（`generate-icon`, `register`, `doctor`, `e2e-verify`） |
+
+## 状態機械
+
+`InputSessionEngine` は 3 つの状態で動作する。
+
+- `.passthrough`: 全キーを `handled: false` でアプリへ素通しし、対象 ASCII 文字だけ `RomajiBuffer` に記録する。`activateServer` 時は `com.apple.keylayout.ABC` を指定して US 配列入力を固定する。
+- `.deletingTerminalRomaji`: ターミナルへの合成削除送出から `kVK_F20` センチネル到着までの待機状態。余分な打鍵はキューに退避し、センチネル受信後に未確定表示を出してから順再生する。250ms タイムアウト時は、削除がすべて終わっていれば未確定表示へ進み、未完了なら `.passthrough` へ安全に復帰する。
+- `.composing`: 候補選択中。`Space` / `Ctrl + N` / `Down`、`Shift + Space` / `Ctrl + P` / `Up` で候補を移動する。`Enter` / `Ctrl + M` / `Ctrl + J` で確定して `handled: true` を返し、`0x0A` の漏洩を防ぐ。
+
+## クライアント別の置換戦略
+
+`ClientStrategy.decide` が対象アプリに応じて置換方式を選ぶ。
+
+### Cocoa テキスト欄（`nativeReplacement`）
+
+`selectedRange()` と直前文字列を照合し、一致した末尾ローマ字の範囲だけを `setMarkedText(..., replacementRange:)` で直接置換する。一致しない場合は誤消去を防ぐため変換を中止する。
+
+### ターミナル（`terminalBackspace`）
+
+既知のターミナル（Ghostty, Terminal.app, iTerm2, kitty, Alacritty, WezTerm, Hyper, Warp, Rex）および `selectedRange()` を取得できないアプリでは、PTY の入出力順序を保つために以下を行う。
+
+1. 送信するローマ字文字数分の `kVK_Delete`（51）と末尾の `kVK_F20`（90）センチネルを、`.cgSessionEventTap` 経由で FIFO 送出する。
+2. 合成イベントは単一の `CGEventSource(stateID: .privateState)` を再利用して `flags = []` で生成し、物理 `Control` キーの混入と `SLSEventSourceCreate` 共有メモリページのリークを防ぐ。
+3. macOS の `IMKClient_Modern` は XPC 境界で `CGEventField.eventSourceUserData` を落とすため、センチネルは `keyCode == 90` で先に検出し、`.deletingTerminalRomaji` 中の先頭 `N` 個の通常 `.backspace` も合成削除として扱う。
+4. センチネル受信後に `setMarkedText` と候補表示を行い、待機中に溜まったキーを再生する。
+
+## `libghostty` の自動確定対応
+
+変換中に印字可能 ASCII キー（`0x21...0x7E`）が押された場合、`handled: true` を返しつつ「確定文字列」と「押された 1 文字」を 2 回の `insertText` で送る。`handled: false` を返すと `libghostty` の `keyTextAccumulator` が後続キーを落とすことがあるため、この 2 段階 `insertText` で自動確定と次文字入力を同時に保証する。
+
+## 変換パイプライン
+
+`KanaKanjiConversionProvider` が `AzooKeyKanaKanjiConverter`（同梱辞書）と `Zenzai`（`zenz-v3.1-small.gguf` / Metal GPU）で一括変換する。モデルファイルは `~/Library/Application Support/Imo/Models/` に別ダウンロードし、未配置または検証失敗時は辞書のみの変換へフォールバックする。
+
+## 候補パネルとライフサイクル
+
+- `recognizedEvents(_:)` は `.keyDown` のみを返し、クリック時の同期的な `commitComposition:` を IMK 側に任せる。
+- `cancelComposition()` は `super` を呼ばずに内部状態だけ破棄し、クライアントが破棄したテキストへの再挿入を防ぐ。`hidePalettes()` と非変換時の `activateServer` でも候補パネルを確実に閉じる。
+- 候補位置は `attributes(forCharacterIndex:lineHeightRectangle:)` を優先し、`.zero` の場合は `firstRect(forCharacterRange:actualRange:)` へフォールバックする。無効座標や `.zero` のときは `NSEvent.mouseLocation` の属する画面を基準にし、幅 0 のキャレット矩形でも正しい画面を選ぶよう最低 `1x1` で判定し、反転後は `visibleFrame.minY` 以上にクランプする。

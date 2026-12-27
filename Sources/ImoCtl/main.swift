@@ -217,21 +217,6 @@ func runDoctor() -> Int32 {
         print("[WARN] Accessibility (current process): not trusted (note: macOS tracks TCC per-app; toggle Imo.app ON in System Settings > Privacy & Security > Accessibility for terminal CGEvent Backspace)")
     }
 
-    let pgrep = shellOutput("/usr/bin/pgrep", ["-af", "hx-imed"])
-    if pgrep.status == 0 && !pgrep.output.isEmpty {
-        print("[WARN] Competing hx-imed process detected: \(pgrep.output)")
-    } else {
-        print("[OK] No competing hx-imed process running")
-    }
-
-    let uid = String(getuid())
-    let launchctl = shellOutput("/bin/launchctl", ["print", "gui/\(uid)/org.nix-community.home.hx-imed"])
-    if launchctl.status == 0 {
-        print("[WARN] LaunchAgent org.nix-community.home.hx-imed is loaded")
-    } else {
-        print("[OK] LaunchAgent org.nix-community.home.hx-imed is not loaded")
-    }
-
     return hasFailure ? 1 : 0
 }
 
