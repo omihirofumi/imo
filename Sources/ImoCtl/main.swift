@@ -42,9 +42,7 @@ func runGenerateIcon(outputPath: String) throws {
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = context
 
-        let scale = CGFloat(entry.pixels) / entry.points
         let cg = context.cgContext
-        cg.scaleBy(x: scale, y: scale)
         cg.clear(CGRect(x: 0, y: 0, width: entry.points, height: entry.points))
 
         let boxRect = NSRect(x: 1.5, y: 2.5, width: 15, height: 13)
@@ -82,6 +80,9 @@ func runGenerateIcon(outputPath: String) throws {
 }
 
 func runRegister(appPath: String, selectAfterEnable: Bool) throws {
+    MainActor.assumeIsolated {
+        _ = NSApplication.shared
+    }
     let appURL = URL(fileURLWithPath: (appPath as NSString).expandingTildeInPath)
     guard FileManager.default.fileExists(atPath: appURL.path) else {
         throw CLIError.message("App bundle not found: \(appURL.path)")
@@ -92,6 +93,7 @@ func runRegister(appPath: String, selectAfterEnable: Bool) throws {
         throw CLIError.message("TISRegisterInputSource failed with OSStatus \(registerStatus)")
     }
     print("TISRegisterInputSource OK: \(appURL.path)")
+    RunLoop.current.run(until: Date().addingTimeInterval(0.2))
 
     var registeredSources: [TISInputSource] = []
     let candidates = [appBundleID, inputModeID]
@@ -128,6 +130,7 @@ func runRegister(appPath: String, selectAfterEnable: Bool) throws {
             }
         }
     }
+    RunLoop.current.run(until: Date().addingTimeInterval(0.5))
 }
 
 func shellOutput(_ executable: String, _ arguments: [String]) -> (status: Int32, output: String) {
@@ -170,6 +173,10 @@ func runDoctor() -> Int32 {
     }
 
     let filter = [kTISPropertyInputSourceID as String: inputModeID] as CFDictionary
+    let activeList = TISCreateInputSourceList(filter, false)?.takeRetainedValue() as? [TISInputSource] ?? []
+    let hitoolbox = shellOutput("/usr/bin/defaults", ["read", "com.apple.HIToolbox", "AppleEnabledInputSources"])
+    let inHIToolboxPrefs = hitoolbox.status == 0 && hitoolbox.output.contains(appBundleID)
+
     if let list = TISCreateInputSourceList(filter, true)?.takeRetainedValue() as? [TISInputSource],
        let source = list.first
     {
@@ -178,8 +185,10 @@ func runDoctor() -> Int32 {
             let cfBool = Unmanaged<CFBoolean>.fromOpaque(rawPtr).takeUnretainedValue()
             enabled = CFBooleanGetValue(cfBool)
         }
-        if enabled {
-            print("[OK] TIS input source registered & enabled: \(inputModeID)")
+        if enabled && !activeList.isEmpty && inHIToolboxPrefs {
+            print("[OK] TIS input source registered & enabled in menu bar: \(inputModeID)")
+        } else if enabled {
+            print("[WARN] TIS input source registered (enabled=\(enabled), activeList=\(!activeList.isEmpty), inHIToolboxPrefs=\(inHIToolboxPrefs)): \(inputModeID)")
         } else {
             print("[WARN] TIS input source registered but disabled: \(inputModeID)")
             hasFailure = true

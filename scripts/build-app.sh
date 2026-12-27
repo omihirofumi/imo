@@ -3,7 +3,9 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="Imo.app"
-BUILD_OUT="${REPO_ROOT}/build/${APP_NAME}"
+STAGING_DIR="/tmp/imo-app-staging"
+BUILD_OUT="${STAGING_DIR}/${APP_NAME}"
+LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 RELEASE_DIR="${REPO_ROOT}/.build/release"
 ARCH_RELEASE_DIR="${REPO_ROOT}/.build/arm64-apple-macosx/release"
 BIN_DIR="${ARCH_RELEASE_DIR}"
@@ -14,10 +16,18 @@ fi
 BUNDLE_ID="io.github.omihirofumi.inputmethod.Imo"
 SIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
 
+if [[ -d "${REPO_ROOT}/build/${APP_NAME}" ]]; then
+  "${LSREGISTER}" -u "${REPO_ROOT}/build/${APP_NAME}" 2>/dev/null || true
+  rm -rf "${REPO_ROOT}/build"
+fi
+
 swift build -c release --product Imo
 swift build -c release --product ImoCtl
 
-rm -rf "${BUILD_OUT}"
+if [[ -d "${BUILD_OUT}" ]]; then
+  "${LSREGISTER}" -u "${BUILD_OUT}" 2>/dev/null || true
+fi
+rm -rf "${STAGING_DIR}"
 mkdir -p "${BUILD_OUT}/Contents/MacOS"
 mkdir -p "${BUILD_OUT}/Contents/Resources/en.lproj"
 mkdir -p "${BUILD_OUT}/Contents/Resources/ja.lproj"

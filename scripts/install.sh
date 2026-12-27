@@ -2,24 +2,34 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-BUILD_APP="${REPO_ROOT}/build/Imo.app"
+STAGING_DIR="/tmp/imo-app-staging"
+STAGING_APP="${STAGING_DIR}/Imo.app"
 DEST_DIR="${HOME}/Library/Input Methods"
 DEST_APP="${DEST_DIR}/Imo.app"
+LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 RELEASE_DIR="${REPO_ROOT}/.build/arm64-apple-macosx/release"
 if [[ ! -d "${RELEASE_DIR}" ]]; then
   RELEASE_DIR="${REPO_ROOT}/.build/release"
 fi
 
-if [[ ! -d "${BUILD_APP}" ]]; then
-  "${REPO_ROOT}/scripts/build-app.sh"
-fi
+"${REPO_ROOT}/scripts/build-app.sh"
 
 mkdir -p "${DEST_DIR}"
 pkill -x Imo 2>/dev/null || true
 rm -rf "${DEST_APP}"
-cp -R "${BUILD_APP}" "${DEST_APP}"
-codesign --verify --deep --strict "${DEST_APP}"
+cp -R "${STAGING_APP}" "${DEST_APP}"
+"${LSREGISTER}" -u "${STAGING_APP}" 2>/dev/null || true
+rm -rf "${STAGING_DIR}"
 
+codesign --verify --deep --strict "${DEST_APP}"
+"${LSREGISTER}" -f "${DEST_APP}"
 "${DEST_APP}/Contents/MacOS/Imo" --self-check
-"${RELEASE_DIR}/ImoCtl" register "${DEST_APP}"
+
+open -g "${DEST_APP}"
+sleep 0.5
+"${RELEASE_DIR}/ImoCtl" register "${DEST_APP}" --select
+
+killall imklaunchagent TextInputMenuAgent 2>/dev/null || true
+sleep 1
+"${RELEASE_DIR}/ImoCtl" register "${DEST_APP}" --select
 "${RELEASE_DIR}/ImoCtl" doctor
