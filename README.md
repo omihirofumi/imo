@@ -58,6 +58,6 @@ make doctor
 
 ## ライセンス
 
-- このリポジトリのコード: [BSD Zero Clause License (0BSD)](LICENSE)
+- このリポジトリのコード: [MIT License](LICENSE)
 - 依存ライブラリ: [AzooKeyKanaKanjiConverter](https://github.com/azooKey/AzooKeyKanaKanjiConverter) (MIT)
 - 変換モデル（別途ダウンロード）: [zenz-v3.1-small-gguf](https://huggingface.co/Miwa-Keita/zenz-v3.1-small-gguf) (CC-BY-SA-4.0)
