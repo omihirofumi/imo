@@ -1,0 +1,203 @@
+import ImoCore
+import Testing
+
+private final class StubConversionProvider: ConversionProviding {
+    var stubbedResults: [String: [String]] = [:]
+    var lastLeftContext: String = ""
+    var committedIndices: [Int] = []
+    var stopCount: Int = 0
+
+    func convert(romaji: String, leftContext: String) -> ConversionResultSet {
+        lastLeftContext = leftContext
+        let candidates = stubbedResults[romaji] ?? ["[\(romaji)]", romaji]
+        return ConversionResultSet(
+            candidates: candidates,
+            originalRomaji: romaji,
+            hiragana: romaji,
+            katakana: romaji,
+            usedZenzai: false,
+            elapsedMilliseconds: 0.1
+        )
+    }
+
+    func commit(selectedIndex: Int) {
+        committedIndices.append(selectedIndex)
+    }
+
+    func stopComposition() {
+        stopCount += 1
+    }
+}
+
+@Suite("InputSessionEngine")
+struct InputSessionEngineTests {
+    @Test("Passes through all normal ASCII and delimiter keys untouched")
+    func passthroughLeavesNormalKeysUntouched() {
+        let stub = StubConversionProvider()
+        let engine = InputSessionEngine(
+            conversionProvider: stub,
+            queryClient: { _ in
+                ClientQueryContext(
+                    bundleIdentifier: "com.apple.TextEdit",
+                    selectedRangeLocation: 0,
+                    selectedRangeLength: 0,
+                    precedingText: "",
+                    leftContext: ""
+                )
+            },
+            isAccessibilityTrusted: { true }
+        )
+
+        for ch in "git push shiteoite" {
+            let event: ImoEvent = ch == " " ? .space(shift: false) : .character(ch, modifiers: [])
+            let output = engine.handle(event)
+            #expect(!output.handled)
+            #expect(output.effects.isEmpty)
+        }
+        #expect(engine.buffer.text == "shiteoite")
+    }
+
+    @Test("Cocoa native conversion supports cycling, auto-commit, and Esc restore")
+    func cocoaConversionLifecycle() {
+        let stub = StubConversionProvider()
+        stub.stubbedResults["shiteoite"] = ["しておいて", "シテオイテ", "shiteoite"]
+
+        let engine = InputSessionEngine(
+            conversionProvider: stub,
+            queryClient: { buffer in
+                ClientQueryContext(
+                    bundleIdentifier: "com.apple.TextEdit",
+                    selectedRangeLocation: 18,
+                    selectedRangeLength: 0,
+                    precedingText: "git push \(buffer.text)",
+                    leftContext: ""
+                )
+            },
+            isAccessibilityTrusted: { true }
+        )
+
+        for ch in "shiteoite" {
+            _ = engine.handle(.character(ch, modifiers: []))
+        }
+
+        let trigger = engine.handle(.controlJ)
+        #expect(trigger.handled)
+        #expect(stub.lastLeftContext == "git push ")
+        #expect(trigger.effects.contains(.setMarkedText(text: "しておいて", replacementRange: TextReplacementRange(location: 9, length: 9))))
+
+        let next = engine.handle(.space(shift: false))
+        #expect(next.effects.contains(.setMarkedText(text: "シテオイテ", replacementRange: nil)))
+
+        let prev = engine.handle(.space(shift: true))
+        #expect(prev.effects.contains(.setMarkedText(text: "しておいて", replacementRange: nil)))
+
+        let autoCommit = engine.handle(.character("k", modifiers: []))
+        #expect(autoCommit.handled)
+        #expect(autoCommit.effects.contains(.insertText("しておいて")))
+        #expect(autoCommit.effects.contains(.insertText("k")))
+        #expect(engine.buffer.text == "k")
+        #expect(engine.state == .passthrough)
+
+        let escTrigger = engine.handle(.controlJ)
+        #expect(escTrigger.handled)
+        let esc = engine.handle(.escape)
+        #expect(esc.handled)
+        #expect(esc.effects.contains(.insertText("k")))
+        #expect(engine.state == .passthrough)
+    }
+
+    @Test("Terminal conversion waits for FIFO sentinel before setMarkedText and replays queued keys")
+    func terminalSentinelOrdering() {
+        let stub = StubConversionProvider()
+        stub.stubbedResults["shiteoite"] = ["しておいて", "shiteoite"]
+
+        let engine = InputSessionEngine(
+            conversionProvider: stub,
+            queryClient: { _ in
+                ClientQueryContext(
+                    bundleIdentifier: "com.superlogical.rex",
+                    selectedRangeLocation: nil,
+                    selectedRangeLength: 0,
+                    precedingText: nil,
+                    leftContext: ""
+                )
+            },
+            isAccessibilityTrusted: { true }
+        )
+
+        for ch in "shiteoite" {
+            _ = engine.handle(.character(ch, modifiers: []))
+        }
+
+        let trigger = engine.handle(.controlJ)
+        #expect(trigger.handled)
+        #expect(trigger.effects == [.postTerminalDeletes(count: 9, romaji: "shiteoite")])
+
+        for _ in 0..<9 {
+            let delDown = engine.handle(.syntheticDelete(keyUp: false))
+            #expect(!delDown.handled)
+            #expect(delDown.effects.isEmpty)
+            let delUp = engine.handle(.syntheticDelete(keyUp: true))
+            #expect(!delUp.handled)
+        }
+
+        let fastKey = engine.handle(.character("a", modifiers: []))
+        #expect(fastKey.handled)
+        #expect(fastKey.effects.isEmpty)
+
+        let sentinel = engine.handle(.syntheticSentinel(keyUp: false))
+        #expect(sentinel.handled)
+        #expect(sentinel.effects.first == .setMarkedText(text: "しておいて", replacementRange: nil))
+        #expect(sentinel.effects.contains(.replayQueuedEvent(.character("a", modifiers: []))))
+    }
+
+    @Test("Terminal conversion requests accessibility permission when untrusted")
+    func terminalUntrustedRequestsPermission() {
+        let stub = StubConversionProvider()
+        let engine = InputSessionEngine(
+            conversionProvider: stub,
+            queryClient: { _ in
+                ClientQueryContext(
+                    bundleIdentifier: "com.superlogical.rex",
+                    selectedRangeLocation: nil,
+                    selectedRangeLength: 0,
+                    precedingText: nil,
+                    leftContext: ""
+                )
+            },
+            isAccessibilityTrusted: { false }
+        )
+
+        for ch in "test" {
+            _ = engine.handle(.character(ch, modifiers: []))
+        }
+
+        let trigger = engine.handle(.controlJ)
+        #expect(trigger.handled)
+        #expect(trigger.effects == [.requestAccessibilityPermission])
+        #expect(engine.state == .passthrough)
+        #expect(engine.buffer.isEmpty)
+    }
+
+    @Test("Empty buffer Ctrl+J passes through untouched")
+    func emptyBufferCtrlJPassesThrough() {
+        let stub = StubConversionProvider()
+        let engine = InputSessionEngine(
+            conversionProvider: stub,
+            queryClient: { _ in
+                ClientQueryContext(
+                    bundleIdentifier: "com.superlogical.rex",
+                    selectedRangeLocation: nil,
+                    selectedRangeLength: 0,
+                    precedingText: nil,
+                    leftContext: ""
+                )
+            },
+            isAccessibilityTrusted: { true }
+        )
+
+        let output = engine.handle(.controlJ)
+        #expect(!output.handled)
+        #expect(output.effects.isEmpty)
+    }
+}

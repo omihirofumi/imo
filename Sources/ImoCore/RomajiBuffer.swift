@@ -1,0 +1,62 @@
+public struct RomajiBuffer: Sendable, Equatable {
+    public static let defaultMaxCapacity = 256
+
+    public private(set) var text: String = ""
+    public let maxCapacity: Int
+
+    public init(maxCapacity: Int = defaultMaxCapacity) {
+        self.maxCapacity = max(1, maxCapacity)
+    }
+
+    public var isEmpty: Bool {
+        text.isEmpty
+    }
+
+    public var utf16Count: Int {
+        text.utf16.count
+    }
+
+    public var scalarCount: Int {
+        text.unicodeScalars.count
+    }
+
+    public mutating func reset() {
+        text.removeAll(keepingCapacity: true)
+    }
+
+    public mutating func deleteLast() {
+        guard !text.isEmpty else { return }
+        text.removeLast()
+    }
+
+    @discardableResult
+    public mutating func record(character: Character) -> Bool {
+        guard let scalar = character.unicodeScalars.first, character.unicodeScalars.count == 1 else {
+            reset()
+            return false
+        }
+
+        let value = scalar.value
+        let isLowercaseASCII = (0x61...0x7A).contains(value)
+        let isDigit = (0x30...0x39).contains(value)
+        let isIntraPhraseSymbol = !text.isEmpty && (character == "-" || character == "," || character == "." || character == "?" || character == "!")
+        let isDisambiguatingApostrophe = character == "'" && text.last == "n"
+
+        if isLowercaseASCII || isDigit || isIntraPhraseSymbol || isDisambiguatingApostrophe {
+            if text.unicodeScalars.count >= maxCapacity {
+                text.removeFirst()
+            }
+            text.append(character)
+            return true
+        }
+
+        reset()
+        return false
+    }
+
+    public mutating func recordString(_ string: String) {
+        for character in string {
+            record(character: character)
+        }
+    }
+}

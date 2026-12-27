@@ -1,0 +1,394 @@
+import AppKit
+import ImoCore
+import InputMethodKit
+import os
+
+public enum ImoEventMapper {
+    public static func map(event: NSEvent) -> ImoEvent {
+        let userData = event.cgEvent?.getIntegerValueField(.eventSourceUserData) ?? 0
+        if userData == TerminalEventPoster.deleteEventTag {
+            return .syntheticDelete(keyUp: event.type == .keyUp)
+        }
+        if userData == TerminalEventPoster.sentinelEventTag {
+            return .syntheticSentinel(keyUp: event.type == .keyUp)
+        }
+
+        switch event.type {
+        case .leftMouseDown, .rightMouseDown, .otherMouseDown:
+            return .mouseDown
+        case .keyDown:
+            return mapKeyDown(event)
+        default:
+            return .otherModifiedKey
+        }
+    }
+
+    private static func mapKeyDown(_ event: NSEvent) -> ImoEvent {
+        let rawFlags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        var modifiers: ImoModifiers = []
+        if rawFlags.contains(.shift) { modifiers.insert(.shift) }
+        if rawFlags.contains(.control) { modifiers.insert(.control) }
+        if rawFlags.contains(.option) { modifiers.insert(.option) }
+        if rawFlags.contains(.command) { modifiers.insert(.command) }
+
+        let keyCode = event.keyCode
+        let isCtrlOnly = modifiers == [.control]
+
+        if isCtrlOnly {
+            switch keyCode {
+            case 38: return .controlJ
+            case 4: return .controlH
+            case 45: return .controlN
+            case 35: return .controlP
+            case 46: return .controlM
+            case 33: return .controlBracketLeft
+            default: break
+            }
+            if let baseChar = event.charactersIgnoringModifiers?.lowercased() {
+                switch baseChar {
+                case "j": return .controlJ
+                case "h": return .controlH
+                case "n": return .controlN
+                case "p": return .controlP
+                case "m": return .controlM
+                case "[": return .controlBracketLeft
+                default: break
+                }
+            }
+            return .otherModifiedKey
+        }
+
+        switch keyCode {
+        case 36, 76: return .returnKey
+        case 53: return .escape
+        case 51: return .backspace
+        case 48: return .tab
+        case 49:
+            if modifiers.contains(.command) || modifiers.contains(.control) || modifiers.contains(.option) {
+                return .otherModifiedKey
+            }
+            return .space(shift: modifiers.contains(.shift))
+        case 126: return .upArrow
+        case 125: return .downArrow
+        case 123: return .leftArrow
+        case 124: return .rightArrow
+        case 115, 116, 117, 119, 121: return .navigationOrDelete
+        default: break
+        }
+
+        if modifiers.contains(.command) || modifiers.contains(.control) || modifiers.contains(.option) {
+            return .otherModifiedKey
+        }
+
+        if let chars = event.characters, chars.count == 1, let ch = chars.first {
+            return .character(ch, modifiers: modifiers)
+        }
+
+        return .otherModifiedKey
+    }
+}
+
+@MainActor
+public final class ImoRuntimeEnvironment {
+    public static let shared = ImoRuntimeEnvironment()
+
+    public let conversionProvider: KanaKanjiConversionProvider
+    public let candidatePanel: CandidatePanel
+    private var controllers = NSHashTable<ImoInputController>.weakObjects()
+    private var mouseMonitor: Any?
+
+    private init() {
+        self.conversionProvider = KanaKanjiConversionProvider()
+        self.candidatePanel = CandidatePanel()
+    }
+
+    public func register(controller: ImoInputController) {
+        controllers.add(controller)
+    }
+
+    public func installGlobalMouseMonitor() {
+        guard mouseMonitor == nil else { return }
+        mouseMonitor = NSEvent.addGlobalMonitorForEvents(
+            matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.notifyGlobalMouseDown()
+            }
+        }
+    }
+
+    public func warmUpAsync() {
+        DispatchQueue.main.async { [weak self] in
+            self?.conversionProvider.warmUp()
+        }
+    }
+
+    private func notifyGlobalMouseDown() {
+        for controller in controllers.allObjects {
+            controller.handleGlobalMouseDown()
+        }
+    }
+}
+
+@MainActor
+private final class ImoControllerState {
+    private static let logger = Logger(subsystem: "io.github.omihirofumi.inputmethod.Imo", category: "controller")
+    private static var didPromptAccessibility = false
+    private static let notFoundRange = NSRange(location: NSNotFound, length: NSNotFound)
+
+    private var engine: InputSessionEngine!
+    private var activeClient: (any IMKTextInput)?
+    private var deleteTimeoutWorkItem: DispatchWorkItem?
+    private let candidatePanel: CandidatePanel
+
+    init(
+        conversionProvider: any ConversionProviding,
+        candidatePanel: CandidatePanel,
+        isAccessibilityTrusted: @escaping () -> Bool
+    ) {
+        self.candidatePanel = candidatePanel
+        self.engine = InputSessionEngine(
+            conversionProvider: conversionProvider,
+            queryClient: { [weak self] buffer in
+                self?.buildClientContext(buffer: buffer) ?? ClientQueryContext(
+                    bundleIdentifier: nil,
+                    selectedRangeLocation: nil,
+                    selectedRangeLength: 0,
+                    precedingText: nil,
+                    leftContext: ""
+                )
+            },
+            isAccessibilityTrusted: isAccessibilityTrusted
+        )
+    }
+
+    func activate(client: (any IMKTextInput)?) {
+        activeClient = client
+        client?.overrideKeyboard(withKeyboardNamed: "com.apple.keylayout.ABC")
+        let output = engine.handle(.activate)
+        applyEffects(output.effects, client: client)
+    }
+
+    func deactivate(client: (any IMKTextInput)?) {
+        let resolvedClient = client ?? activeClient
+        cancelDeleteTimeout()
+        let output = engine.handle(.deactivate)
+        applyEffects(output.effects, client: resolvedClient)
+        activeClient = nil
+    }
+
+    func commitComposition(client: (any IMKTextInput)?) {
+        let resolvedClient = client ?? activeClient
+        cancelDeleteTimeout()
+        let output = engine.handle(.commitComposition)
+        applyEffects(output.effects, client: resolvedClient)
+    }
+
+    func handle(event: NSEvent, client: (any IMKTextInput)?) -> Bool {
+        let resolvedClient = client ?? activeClient
+        activeClient = resolvedClient
+        let mapped = ImoEventMapper.map(event: event)
+        let output = engine.handle(mapped)
+        applyEffects(output.effects, client: resolvedClient)
+        return output.handled
+    }
+
+    func handleGlobalMouseDown() {
+        let output = engine.handle(.mouseDown)
+        applyEffects(output.effects, client: activeClient)
+    }
+
+    private func buildClientContext(buffer: RomajiBuffer) -> ClientQueryContext {
+        guard let client = activeClient else {
+            return ClientQueryContext(
+                bundleIdentifier: nil,
+                selectedRangeLocation: nil,
+                selectedRangeLength: 0,
+                precedingText: nil,
+                leftContext: ""
+            )
+        }
+
+        let bundleID = client.bundleIdentifier()
+        if ClientStrategy.isKnownTerminal(bundleIdentifier: bundleID) {
+            return ClientQueryContext(
+                bundleIdentifier: bundleID,
+                selectedRangeLocation: nil,
+                selectedRangeLength: 0,
+                precedingText: nil,
+                leftContext: ""
+            )
+        }
+
+        let selectedRange = client.selectedRange()
+        guard selectedRange.location != NSNotFound else {
+            return ClientQueryContext(
+                bundleIdentifier: bundleID,
+                selectedRangeLocation: nil,
+                selectedRangeLength: 0,
+                precedingText: nil,
+                leftContext: ""
+            )
+        }
+
+        let readLength = min(selectedRange.location, buffer.utf16Count + 40)
+        var precedingText: String?
+        if readLength > 0 {
+            let queryRange = NSRange(location: selectedRange.location - readLength, length: readLength)
+            var actualRange = NSRange(location: NSNotFound, length: 0)
+            precedingText = client.string(from: queryRange, actualRange: &actualRange)
+        }
+
+        return ClientQueryContext(
+            bundleIdentifier: bundleID,
+            selectedRangeLocation: selectedRange.location,
+            selectedRangeLength: selectedRange.length,
+            precedingText: precedingText,
+            leftContext: ""
+        )
+    }
+
+    private func applyEffects(_ effects: [EngineEffect], client: (any IMKTextInput)?) {
+        for effect in effects {
+            switch effect {
+            case .setMarkedText(let text, let replacementRange):
+                cancelDeleteTimeout()
+                let attributed = NSAttributedString(
+                    string: text,
+                    attributes: [
+                        .underlineStyle: NSUnderlineStyle.single.rawValue,
+                    ]
+                )
+                let nsReplacement = replacementRange.map {
+                    NSRange(location: $0.location, length: $0.length)
+                } ?? Self.notFoundRange
+                let cursorRange = NSRange(location: attributed.length, length: 0)
+                client?.setMarkedText(attributed, selectionRange: cursorRange, replacementRange: nsReplacement)
+
+            case .insertText(let text):
+                client?.insertText(text, replacementRange: Self.notFoundRange)
+
+            case .showCandidates(let displayState):
+                guard let client else { continue }
+                var lineRect = NSRect.zero
+                _ = client.attributes(forCharacterIndex: 0, lineHeightRectangle: &lineRect)
+                candidatePanel.update(
+                    candidates: displayState.candidates,
+                    selectedIndex: displayState.selectedIndex,
+                    anchorRect: lineRect,
+                    clientWindowLevel: client.windowLevel()
+                )
+
+            case .hideCandidates:
+                candidatePanel.hide()
+
+            case .postTerminalDeletes(let count, _):
+                scheduleDeleteTimeout()
+                if !TerminalEventPoster.postDeletesAndSentinel(count: count) {
+                    cancelDeleteTimeout()
+                    let recovered = engine.handle(.terminalDeleteTimeout)
+                    applyEffects(recovered.effects, client: client)
+                }
+
+            case .requestAccessibilityPermission:
+                Self.logger.warning("Accessibility permission is required to send terminal Backspace events")
+                if !Self.didPromptAccessibility {
+                    Self.didPromptAccessibility = true
+                    TerminalEventPoster.requestAccessibilityPrompt()
+                }
+
+            case .commitLearning, .stopConversion:
+                break
+
+            case .replayQueuedEvent(let queued):
+                let replayed = engine.handle(queued)
+                applyEffects(replayed.effects, client: client)
+            }
+        }
+    }
+
+    private func scheduleDeleteTimeout() {
+        cancelDeleteTimeout()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            Self.logger.warning("Terminal sentinel event timed out; recovering to passthrough")
+            let recovered = self.engine.handle(.terminalDeleteTimeout)
+            self.applyEffects(recovered.effects, client: self.activeClient)
+        }
+        deleteTimeoutWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(250), execute: item)
+    }
+
+    private func cancelDeleteTimeout() {
+        deleteTimeoutWorkItem?.cancel()
+        deleteTimeoutWorkItem = nil
+    }
+}
+
+// @objc name prevents Swift module-name mangling so IMKServer finds InputMethodServerControllerClass.
+@objc(ImoInputController)
+public final class ImoInputController: IMKInputController {
+    private let state: ImoControllerState
+
+    public override init!(server: IMKServer!, delegate: Any!, client inputClient: Any!) {
+        let controllerState = MainActor.assumeIsolated {
+            ImoControllerState(
+                conversionProvider: ImoRuntimeEnvironment.shared.conversionProvider,
+                candidatePanel: ImoRuntimeEnvironment.shared.candidatePanel,
+                isAccessibilityTrusted: { TerminalEventPoster.isAccessibilityTrusted() }
+            )
+        }
+        self.state = controllerState
+        super.init(server: server, delegate: delegate, client: inputClient)
+        nonisolated(unsafe) let controller = self
+        MainActor.assumeIsolated {
+            ImoRuntimeEnvironment.shared.register(controller: controller)
+        }
+    }
+
+    public override func recognizedEvents(_ sender: Any!) -> Int {
+        Int(NSEvent.EventTypeMask([.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown]).rawValue)
+    }
+
+    public override func activateServer(_ sender: Any!) {
+        super.activateServer(sender)
+        let state = self.state
+        nonisolated(unsafe) let senderRef = sender
+        MainActor.assumeIsolated {
+            state.activate(client: senderRef as? any IMKTextInput)
+        }
+    }
+
+    public override func deactivateServer(_ sender: Any!) {
+        let state = self.state
+        nonisolated(unsafe) let senderRef = sender
+        MainActor.assumeIsolated {
+            state.deactivate(client: senderRef as? any IMKTextInput)
+        }
+        super.deactivateServer(sender)
+    }
+
+    public override func commitComposition(_ sender: Any!) {
+        let state = self.state
+        nonisolated(unsafe) let senderRef = sender
+        MainActor.assumeIsolated {
+            state.commitComposition(client: senderRef as? any IMKTextInput)
+        }
+        super.commitComposition(sender)
+    }
+
+    public override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
+        guard let event else { return false }
+        let state = self.state
+        nonisolated(unsafe) let eventRef = event
+        nonisolated(unsafe) let senderRef = sender
+        return MainActor.assumeIsolated {
+            state.handle(event: eventRef, client: senderRef as? any IMKTextInput)
+        }
+    }
+
+    @MainActor
+    public func handleGlobalMouseDown() {
+        state.handleGlobalMouseDown()
+    }
+}
