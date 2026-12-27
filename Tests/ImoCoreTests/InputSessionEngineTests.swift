@@ -131,7 +131,21 @@ struct InputSessionEngineTests {
 
         let trigger = engine.handle(.controlJ)
         #expect(trigger.handled)
-        #expect(trigger.effects == [.postTerminalDeletes(count: 9, romaji: "shiteoite")])
+        #expect(trigger.effects == [
+            .setMarkedText(text: InputSessionEngine.terminalPlaceholderMarkedText, replacementRange: nil),
+            .postTerminalDeletes(count: 10, romaji: "shiteoite"),
+        ])
+
+        let keyUpBeforeClear = engine.handle(.syntheticDelete(keyUp: true))
+        #expect(!keyUpBeforeClear.handled)
+        #expect(keyUpBeforeClear.effects.isEmpty)
+
+        let placeholderClear = engine.handle(.syntheticDelete(keyUp: false))
+        #expect(placeholderClear.handled)
+        #expect(placeholderClear.effects == [.setMarkedText(text: "", replacementRange: nil)])
+        let keyUpAfterClear = engine.handle(.syntheticDelete(keyUp: true))
+        #expect(!keyUpAfterClear.handled)
+        #expect(keyUpAfterClear.effects.isEmpty)
 
         for _ in 0..<9 {
             let delDown = engine.handle(.syntheticDelete(keyUp: false))
@@ -174,7 +188,10 @@ struct InputSessionEngineTests {
 
         let trigger = engine.handle(.controlJ)
         #expect(trigger.handled)
-        #expect(trigger.effects == [.requestAccessibilityPermission])
+        #expect(trigger.effects == [
+            .setMarkedText(text: "", replacementRange: nil),
+            .requestAccessibilityPermission,
+        ])
         #expect(engine.state == .passthrough)
         #expect(engine.buffer.isEmpty)
     }
@@ -226,7 +243,14 @@ struct InputSessionEngineTests {
 
         let trigger = engine.handle(.controlJ)
         #expect(trigger.handled)
-        #expect(trigger.effects == [.postTerminalDeletes(count: 9, romaji: "shiteoite")])
+        #expect(trigger.effects == [
+            .setMarkedText(text: InputSessionEngine.terminalPlaceholderMarkedText, replacementRange: nil),
+            .postTerminalDeletes(count: 10, romaji: "shiteoite"),
+        ])
+
+        let placeholderClear = engine.handle(.backspace)
+        #expect(placeholderClear.handled)
+        #expect(placeholderClear.effects == [.setMarkedText(text: "", replacementRange: nil)])
 
         for _ in 0..<9 {
             let bs = engine.handle(.backspace)
@@ -272,7 +296,7 @@ struct InputSessionEngineTests {
             _ = engine.handle(.character(ch, modifiers: []))
         }
         _ = engine.handle(.controlJ)
-        for _ in 0..<3 {
+        for _ in 0..<4 {
             _ = engine.handle(.backspace)
         }
 
@@ -288,6 +312,7 @@ struct InputSessionEngineTests {
             _ = engine.handle(.character(ch, modifiers: []))
         }
         _ = engine.handle(.controlJ)
+        _ = engine.handle(.backspace)
         _ = engine.handle(.backspace)
 
         let aborted = engine.handle(.terminalDeleteTimeout)
@@ -318,7 +343,7 @@ struct InputSessionEngineTests {
             _ = engine.handle(.character(ch, modifiers: []))
         }
         _ = engine.handle(.controlJ)
-        for _ in 0..<9 {
+        for _ in 0..<10 {
             _ = engine.handle(.backspace)
         }
         _ = engine.handle(.syntheticSentinel(keyUp: false))
@@ -371,7 +396,11 @@ struct InputSessionEngineTests {
         _ = engine.handle(.controlJ)
         let deletingCancel = engine.handle(.cancelComposition)
         #expect(!deletingCancel.handled)
-        #expect(deletingCancel.effects == [.stopConversion, .hideCandidates])
+        #expect(deletingCancel.effects == [
+            .setMarkedText(text: "", replacementRange: nil),
+            .stopConversion,
+            .hideCandidates,
+        ])
         #expect(engine.state == .passthrough)
         #expect(stub.stopCount == 1)
 
@@ -379,7 +408,7 @@ struct InputSessionEngineTests {
             _ = engine.handle(.character(ch, modifiers: []))
         }
         _ = engine.handle(.controlJ)
-        for _ in 0..<3 {
+        for _ in 0..<4 {
             _ = engine.handle(.backspace)
         }
         _ = engine.handle(.syntheticSentinel(keyUp: false))
@@ -391,5 +420,48 @@ struct InputSessionEngineTests {
         #expect(engine.lastCommittedContext.isEmpty)
         #expect(stub.committedIndices.isEmpty)
         #expect(stub.stopCount == 2)
+    }
+
+    @Test("Aborting while clearingPlaceholder always clears placeholder marked text")
+    func exitsWhileClearingPlaceholderClearMarkedText() {
+        let exitEvents: [ImoEvent] = [
+            .terminalDeleteTimeout,
+            .cancelComposition,
+            .deactivate,
+            .commitComposition,
+        ]
+        for exitEvent in exitEvents {
+            let stub = StubConversionProvider()
+            stub.stubbedResults["abc"] = ["あ", "abc"]
+            let engine = InputSessionEngine(
+                conversionProvider: stub,
+                queryClient: { _ in
+                    ClientQueryContext(
+                        bundleIdentifier: "com.mitchellh.ghostty",
+                        selectedRangeLocation: nil,
+                        selectedRangeLength: 0,
+                        precedingText: nil,
+                        leftContext: ""
+                    )
+                },
+                isAccessibilityTrusted: { true }
+            )
+
+            for ch in "abc" {
+                _ = engine.handle(.character(ch, modifiers: []))
+            }
+            _ = engine.handle(.controlJ)
+
+            let out = engine.handle(exitEvent)
+            #expect(!out.handled)
+            #expect(out.effects == [
+                .setMarkedText(text: "", replacementRange: nil),
+                .stopConversion,
+                .hideCandidates,
+            ])
+            #expect(engine.state == .passthrough)
+            #expect(engine.buffer.isEmpty)
+            #expect(stub.stopCount == 1)
+        }
     }
 }

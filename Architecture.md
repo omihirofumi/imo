@@ -17,7 +17,7 @@
 `InputSessionEngine` は 3 つの状態で動作する。
 
 - `.passthrough`: 全キーを `handled: false` でアプリへ素通しし、対象 ASCII 文字だけ `RomajiBuffer` に記録する。`activateServer` 時は `com.apple.keylayout.ABC` を指定して US 配列入力を固定する。
-- `.deletingTerminalRomaji`: ターミナルへの合成削除送出から `kVK_F20` センチネル到着までの待機状態。余分な打鍵はキューに退避し、センチネル受信後に未確定表示を出してから順再生する。250ms タイムアウト時は、削除がすべて終わっていれば未確定表示へ進み、未完了なら `.passthrough` へ安全に復帰する。
+- `.deletingTerminalRomaji`: `Ctrl + J` 直後にプレースホルダーの未確定文字列（`\u{200B}`）を設定して Ghostty / Rex の `0x0A` 漏洩を防ぎつつ、`N + 1` 個の合成削除と `kVK_F20` センチネルの完了を待つ状態。先頭 1 個目の削除でプレースホルダーを消去し、残り `N` 個を PTY へ通す。余分な打鍵はキューに退避し、センチネル受信後に未確定表示を出してから順再生する。250ms タイムアウト時は、プレースホルダー消去と `N` 個の削除がすべて終わっていれば未確定表示へ進み、未完了なら（必要ならプレースホルダーも消去して）`.passthrough` へ安全に復帰する。
 - `.composing`: 候補選択中。`Space` / `Ctrl + N` / `Down`、`Shift + Space` / `Ctrl + P` / `Up` で候補を移動する。`Enter` / `Ctrl + M` / `Ctrl + J` で確定して `handled: true` を返し、`0x0A` の漏洩を防ぐ。
 
 ## クライアント別の置換戦略
@@ -32,10 +32,11 @@
 
 既知のターミナル（Ghostty, Terminal.app, iTerm2, kitty, Alacritty, WezTerm, Hyper, Warp, Rex）および `selectedRange()` を取得できないアプリでは、PTY の入出力順序を保つために以下を行う。
 
-1. 送信するローマ字文字数分の `kVK_Delete`（51）と末尾の `kVK_F20`（90）センチネルを、`.cgSessionEventTap` 経由で FIFO 送出する。
-2. 合成イベントは単一の `CGEventSource(stateID: .privateState)` を再利用して `flags = []` で生成し、物理 `Control` キーの混入と `SLSEventSourceCreate` 共有メモリページのリークを防ぐ。
-3. macOS の `IMKClient_Modern` は XPC 境界で `CGEventField.eventSourceUserData` を落とすため、センチネルは `keyCode == 90` で先に検出し、`.deletingTerminalRomaji` 中の先頭 `N` 個の通常 `.backspace` も合成削除として扱う。
-4. センチネル受信後に `setMarkedText` と候補表示を行い、待機中に溜まったキーを再生する。
+1. `Ctrl + J` 受信と同時に `\u{200B}` のプレースホルダーを `setMarkedText` で設定し、Ghostty / Rex に未確定入力中と認識させて `0x0A` の PTY 送信を防ぐ（下線スタイルは付けない）。アクセシビリティ未許可時は空文字列の `setMarkedText` で同じく `0x0A` を抑止しつつ権限を要求する。
+2. 送信するローマ字文字数 + 1 個の `kVK_Delete`（51）と末尾の `kVK_F20`（90）センチネルを、`.cgSessionEventTap` 経由で FIFO 送出する。
+3. 合成イベントは単一の `CGEventSource(stateID: .privateState)` を再利用して `flags = []` で生成し、物理 `Control` キーの混入と `SLSEventSourceCreate` 共有メモリページのリークを防ぐ。
+4. macOS の `IMKClient_Modern` は XPC 境界で `CGEventField.eventSourceUserData` を落とすため、センチネルは `keyCode == 90` で先に検出し、`.deletingTerminalRomaji` 中の先頭 1 個目の削除で `\u{200B}` を消去（`handled: true`）し、続く `N` 個の通常 `.backspace` を PTY への合成削除として通す。
+5. センチネル受信後に `setMarkedText` と候補表示を行い、待機中に溜まったキーを再生する。プレースホルダー消去前の `.setMarkedText(text: "")` でタイムアウトを解除せず、`.deletingTerminalRomaji` から離脱するときだけ解除する。
 
 ## `libghostty` の自動確定対応
 
@@ -49,4 +50,4 @@
 
 - `recognizedEvents(_:)` は `.keyDown` のみを返し、クリック時の同期的な `commitComposition:` を IMK 側に任せる。
 - `cancelComposition()` は `super` を呼ばずに内部状態だけ破棄し、クライアントが破棄したテキストへの再挿入を防ぐ。`hidePalettes()` と非変換時の `activateServer` でも候補パネルを確実に閉じる。
-- 候補位置は `attributes(forCharacterIndex:lineHeightRectangle:)` を優先し、`.zero` の場合は `firstRect(forCharacterRange:actualRange:)` へフォールバックする。無効座標や `.zero` のときは `NSEvent.mouseLocation` の属する画面を基準にし、幅 0 のキャレット矩形でも正しい画面を選ぶよう最低 `1x1` で判定し、反転後は `visibleFrame.minY` 以上にクランプする。
+- 候補位置は長さ 0 の `firstRect(forCharacterRange:actualRange:)` を優先し（Ghostty で `range.length > 0` が QuickLook 選択経路へ入るのを避けるため）、`.zero` の場合だけ `attributes(forCharacterIndex:lineHeightRectangle:)` へフォールバックする。無効座標や `.zero` のときは `NSEvent.mouseLocation` の属する画面を基準にし、幅 0 のキャレット矩形でも正しい画面を選ぶよう最低 `1x1` で判定し、反転後は `visibleFrame.minY` 以上にクランプする。

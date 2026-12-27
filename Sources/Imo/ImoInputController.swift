@@ -271,14 +271,12 @@ private final class ImoControllerState {
         for effect in effects {
             switch effect {
             case .setMarkedText(let text, let replacementRange):
-                cancelDeleteTimeout()
                 Self.logger.info("Applying marked text (nativeReplacement=\(replacementRange != nil))")
-                let attributed = NSAttributedString(
-                    string: text,
-                    attributes: [
-                        .underlineStyle: NSUnderlineStyle.single.rawValue,
-                    ]
-                )
+                let attributes: [NSAttributedString.Key: Any] =
+                    !text.isEmpty && text != InputSessionEngine.terminalPlaceholderMarkedText
+                    ? [.underlineStyle: NSUnderlineStyle.single.rawValue]
+                    : [:]
+                let attributed = NSAttributedString(string: text, attributes: attributes)
                 let nsReplacement = replacementRange.map {
                     NSRange(location: $0.location, length: $0.length)
                 } ?? Self.notFoundRange
@@ -290,24 +288,24 @@ private final class ImoControllerState {
 
             case .showCandidates(let displayState):
                 guard let client else { continue }
-                var lineRect = NSRect.zero
-                _ = client.attributes(forCharacterIndex: 0, lineHeightRectangle: &lineRect)
+                let marked = client.markedRange()
+                let selected = client.selectedRange()
+                let location: Int
+                if marked.location != NSNotFound {
+                    location = marked.location
+                } else if selected.location != NSNotFound {
+                    location = selected.location
+                } else {
+                    location = 0
+                }
+                var actualRange = NSRange(location: NSNotFound, length: 0)
+                // Query length-0 firstRect first so Ghostty does not take its range-length > 0 QuickLook selection path.
+                var lineRect = client.firstRect(
+                    forCharacterRange: NSRange(location: location, length: 0),
+                    actualRange: &actualRange
+                )
                 if lineRect == .zero {
-                    let marked = client.markedRange()
-                    let selected = client.selectedRange()
-                    let location: Int
-                    if marked.location != NSNotFound {
-                        location = marked.location
-                    } else if selected.location != NSNotFound {
-                        location = selected.location
-                    } else {
-                        location = 0
-                    }
-                    var actualRange = NSRange(location: NSNotFound, length: 0)
-                    lineRect = client.firstRect(
-                        forCharacterRange: NSRange(location: location, length: 0),
-                        actualRange: &actualRange
-                    )
+                    _ = client.attributes(forCharacterIndex: 0, lineHeightRectangle: &lineRect)
                 }
                 candidatePanel.update(
                     candidates: displayState.candidates,
@@ -343,6 +341,10 @@ private final class ImoControllerState {
                 applyEffects(replayed.effects, client: client)
             }
         }
+        if case .deletingTerminalRomaji = engine.state {
+            return
+        }
+        cancelDeleteTimeout()
     }
 
     private func scheduleDeleteTimeout() {

@@ -99,6 +99,8 @@ public struct ClientQueryContext: Sendable, Equatable {
 }
 
 public final class InputSessionEngine {
+    public static let terminalPlaceholderMarkedText = "\u{200B}"
+
     public struct ComposingSession: Sendable, Equatable {
         public let originalRomaji: String
         public let candidates: [String]
@@ -122,7 +124,12 @@ public final class InputSessionEngine {
 
     public enum State: Sendable, Equatable {
         case passthrough
-        case deletingTerminalRomaji(remainingDeletes: Int, session: ComposingSession, pendingEvents: [ImoEvent])
+        case deletingTerminalRomaji(
+            clearingPlaceholder: Bool,
+            remainingDeletes: Int,
+            session: ComposingSession,
+            pendingEvents: [ImoEvent]
+        )
         case composing(ComposingSession)
     }
 
@@ -148,9 +155,10 @@ public final class InputSessionEngine {
         switch state {
         case .passthrough:
             return handlePassthrough(event)
-        case .deletingTerminalRomaji(let remainingDeletes, let session, let pendingEvents):
+        case .deletingTerminalRomaji(let clearingPlaceholder, let remainingDeletes, let session, let pendingEvents):
             return handleDeletingTerminalRomaji(
                 event,
+                clearingPlaceholder: clearingPlaceholder,
                 remainingDeletes: remainingDeletes,
                 session: session,
                 pendingEvents: pendingEvents
@@ -241,7 +249,13 @@ public final class InputSessionEngine {
         case .terminalBackspace(let deleteCount, let romaji):
             guard isAccessibilityTrusted() else {
                 buffer.reset()
-                return EngineOutput(handled: true, effects: [.requestAccessibilityPermission])
+                return EngineOutput(
+                    handled: true,
+                    effects: [
+                        .setMarkedText(text: "", replacementRange: nil),
+                        .requestAccessibilityPermission,
+                    ]
+                )
             }
             let leftContext = String(lastCommittedContext.suffix(40))
             let result = conversionProvider.convert(romaji: romaji, leftContext: leftContext)
@@ -254,38 +268,71 @@ public final class InputSessionEngine {
             )
             buffer.reset()
             state = .deletingTerminalRomaji(
+                clearingPlaceholder: true,
                 remainingDeletes: deleteCount,
                 session: session,
                 pendingEvents: []
             )
+            // Immediate non-empty preedit puts Ghostty and Rex into composing mode on Ctrl+J so 0x0A is not sent to the PTY.
             return EngineOutput(
                 handled: true,
-                effects: [.postTerminalDeletes(count: deleteCount, romaji: romaji)]
+                effects: [
+                    .setMarkedText(text: Self.terminalPlaceholderMarkedText, replacementRange: nil),
+                    .postTerminalDeletes(count: deleteCount + 1, romaji: romaji),
+                ]
             )
         }
     }
 
     private func handleDeletingTerminalRomaji(
         _ event: ImoEvent,
+        clearingPlaceholder: Bool,
         remainingDeletes: Int,
         session: ComposingSession,
         pendingEvents: [ImoEvent]
     ) -> EngineOutput {
         switch event {
         case .syntheticDelete(let keyUp):
-            if !keyUp {
-                let nextRemaining = max(0, remainingDeletes - 1)
+            if keyUp {
+                return EngineOutput(handled: false)
+            }
+            if clearingPlaceholder {
                 state = .deletingTerminalRomaji(
-                    remainingDeletes: nextRemaining,
+                    clearingPlaceholder: false,
+                    remainingDeletes: remainingDeletes,
                     session: session,
                     pendingEvents: pendingEvents
                 )
+                return EngineOutput(
+                    handled: true,
+                    effects: [.setMarkedText(text: "", replacementRange: nil)]
+                )
             }
+            let nextRemaining = max(0, remainingDeletes - 1)
+            state = .deletingTerminalRomaji(
+                clearingPlaceholder: false,
+                remainingDeletes: nextRemaining,
+                session: session,
+                pendingEvents: pendingEvents
+            )
             return EngineOutput(handled: false)
+
+        case .backspace where clearingPlaceholder:
+            state = .deletingTerminalRomaji(
+                clearingPlaceholder: false,
+                remainingDeletes: remainingDeletes,
+                session: session,
+                pendingEvents: pendingEvents
+            )
+            return EngineOutput(
+                handled: true,
+                effects: [.setMarkedText(text: "", replacementRange: nil)]
+            )
 
         // IMKClient_Modern strips CGEventField.eventSourceUserData across XPC, so synthetic deletes arrive as plain .backspace.
         case .backspace where remainingDeletes > 0:
             state = .deletingTerminalRomaji(
+                clearingPlaceholder: false,
                 remainingDeletes: remainingDeletes - 1,
                 session: session,
                 pendingEvents: pendingEvents
@@ -307,7 +354,7 @@ public final class InputSessionEngine {
             return EngineOutput(handled: true, effects: effects)
 
         case .terminalDeleteTimeout:
-            if remainingDeletes == 0 {
+            if !clearingPlaceholder && remainingDeletes == 0 {
                 state = .composing(session)
                 var effects: [EngineEffect] = [
                     .setMarkedText(text: session.selectedCandidate, replacementRange: nil),
@@ -322,14 +369,22 @@ public final class InputSessionEngine {
             buffer.reset()
             lastCommittedContext = ""
             conversionProvider.stopComposition()
-            return EngineOutput(handled: false, effects: [.stopConversion, .hideCandidates])
+            var effects: [EngineEffect] = [.stopConversion, .hideCandidates]
+            if clearingPlaceholder {
+                effects.insert(.setMarkedText(text: "", replacementRange: nil), at: 0)
+            }
+            return EngineOutput(handled: false, effects: effects)
 
         case .deactivate, .commitComposition, .cancelComposition:
             state = .passthrough
             buffer.reset()
             lastCommittedContext = ""
             conversionProvider.stopComposition()
-            return EngineOutput(handled: false, effects: [.stopConversion, .hideCandidates])
+            var effects: [EngineEffect] = [.stopConversion, .hideCandidates]
+            if clearingPlaceholder {
+                effects.insert(.setMarkedText(text: "", replacementRange: nil), at: 0)
+            }
+            return EngineOutput(handled: false, effects: effects)
 
         case .activate, .mouseDown:
             return EngineOutput(handled: false)
@@ -338,6 +393,7 @@ public final class InputSessionEngine {
             var updatedQueue = pendingEvents
             updatedQueue.append(event)
             state = .deletingTerminalRomaji(
+                clearingPlaceholder: clearingPlaceholder,
                 remainingDeletes: remainingDeletes,
                 session: session,
                 pendingEvents: updatedQueue

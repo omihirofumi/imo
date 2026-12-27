@@ -222,19 +222,74 @@ func runDoctor() -> Int32 {
 
 @MainActor
 final class SimulatedRexClient: NSView, @MainActor NSTextInputClient {
-    let simulatedBundleID = "com.superlogical.rex"
+    enum Mode {
+        case rexHandleEvent
+        case ghosttyInterpretKeyEvents
+
+        var label: String {
+            switch self {
+            case .rexHandleEvent: return "Rex"
+            case .ghosttyInterpretKeyEvents: return "Ghostty"
+            }
+        }
+
+        var bundleIdentifier: String {
+            switch self {
+            case .rexHandleEvent: return "com.superlogical.rex"
+            case .ghosttyInterpretKeyEvents: return "com.mitchellh.ghostty"
+            }
+        }
+    }
+
+    let mode: Mode
     var ptyEvents: [String] = []
     var remoteLine: String = ""
     var marked: String = ""
     var keyTextAccumulator: [String]?
+    private var markedBefore = false
+    private var didReceiveIMECallback = false
 
-    override init(frame frameRect: NSRect) {
+    init(mode: Mode, frame frameRect: NSRect) {
+        self.mode = mode
         super.init(frame: frameRect)
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    func beginEvent() {
+        markedBefore = !marked.isEmpty
+        didReceiveIMECallback = false
+        keyTextAccumulator = []
+    }
+
+    func finishEvent(handled: Bool, isControlOnly: Bool = false, fallbackText: String? = nil, isDelete: Bool = false) {
+        defer { keyTextAccumulator = nil }
+        switch mode {
+        case .rexHandleEvent:
+            if handled && !didReceiveIMECallback && !markedBefore && marked.isEmpty && isControlOnly {
+                ptyEvents.append("KEY:\n")
+                remoteLine.append("\n")
+            } else if !handled && !didReceiveIMECallback {
+                if isDelete {
+                    receiveUnhandledDelete()
+                } else if let fallbackText {
+                    receiveUnhandledChar(fallbackText)
+                }
+            }
+        case .ghosttyInterpretKeyEvents:
+            let composing = !marked.isEmpty || markedBefore
+            let hasAccumulated = !(keyTextAccumulator?.isEmpty ?? true)
+            if !composing && !hasAccumulated {
+                if isDelete {
+                    receiveUnhandledDelete()
+                } else if let fallbackText {
+                    receiveUnhandledChar(fallbackText)
+                }
+            }
+        }
     }
 
     func receiveUnhandledDelete() {
@@ -245,16 +300,13 @@ final class SimulatedRexClient: NSView, @MainActor NSTextInputClient {
     }
 
     func receiveUnhandledChar(_ text: String) {
-        // Matches libghostty: if insertText fired during the same event, raw key text is skipped.
-        if let acc = keyTextAccumulator, !acc.isEmpty {
-            return
-        }
         ptyEvents.append("KEY:\(text)")
         remoteLine.append(text)
     }
 
     func insertText(_ string: Any, replacementRange: NSRange) {
         let str = (string as? NSAttributedString)?.string ?? (string as? String) ?? ""
+        didReceiveIMECallback = true
         marked = ""
         keyTextAccumulator?.append(str)
         ptyEvents.append("INSERT:\(str)")
@@ -262,10 +314,12 @@ final class SimulatedRexClient: NSView, @MainActor NSTextInputClient {
     }
 
     func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        didReceiveIMECallback = true
         marked = (string as? NSAttributedString)?.string ?? (string as? String) ?? ""
     }
 
     func unmarkText() {
+        didReceiveIMECallback = true
         marked = ""
     }
 
@@ -295,6 +349,178 @@ final class SimulatedRexClient: NSView, @MainActor NSTextInputClient {
 
     func characterIndex(for point: NSPoint) -> Int {
         NSNotFound
+    }
+}
+
+@MainActor
+private func verifyTerminalE2E(mode: SimulatedRexClient.Mode, provider: KanaKanjiConversionProvider) throws {
+    let client = SimulatedRexClient(mode: mode, frame: NSRect(x: 0, y: 0, width: 400, height: 100))
+    let engine = InputSessionEngine(
+        conversionProvider: provider,
+        queryClient: { _ in
+            ClientQueryContext(
+                bundleIdentifier: mode.bundleIdentifier,
+                selectedRangeLocation: nil,
+                selectedRangeLength: 0,
+                precedingText: nil,
+                leftContext: ""
+            )
+        },
+        isAccessibilityTrusted: { true }
+    )
+
+    var postedDeleteCount = 0
+    func apply(_ effects: [EngineEffect]) {
+        for effect in effects {
+            switch effect {
+            case .postTerminalDeletes(let count, _):
+                postedDeleteCount = count
+            case .setMarkedText(let text, _):
+                client.setMarkedText(
+                    text,
+                    selectedRange: NSRange(location: text.utf16.count, length: 0),
+                    replacementRange: NSRange(location: NSNotFound, length: 0)
+                )
+            case .insertText(let text):
+                client.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
+            case .replayQueuedEvent(let queued):
+                apply(engine.handle(queued).effects)
+            default:
+                break
+            }
+        }
+    }
+
+    func dispatch(
+        _ event: ImoEvent,
+        isControlOnly: Bool = false,
+        fallbackText: String? = nil,
+        isDelete: Bool = false
+    ) -> EngineOutput {
+        client.beginEvent()
+        let out = engine.handle(event)
+        apply(out.effects)
+        client.finishEvent(handled: out.handled, isControlOnly: isControlOnly, fallbackText: fallbackText, isDelete: isDelete)
+        return out
+    }
+
+    for ch in "git push shiteoite" {
+        let ev: ImoEvent = ch == " " ? .space(shift: false) : .character(ch, modifiers: [])
+        _ = dispatch(ev, fallbackText: String(ch))
+    }
+
+    _ = dispatch(.controlJ, isControlOnly: true, fallbackText: "\n")
+    guard postedDeleteCount == 10 else {
+        throw CLIError.message("\(mode.label) expected 10 posted deletes (9 + placeholder), got \(postedDeleteCount)")
+    }
+    guard client.marked == InputSessionEngine.terminalPlaceholderMarkedText else {
+        throw CLIError.message("\(mode.label) expected placeholder marked text after Ctrl+J, got '\(client.marked)'")
+    }
+    guard !client.ptyEvents.contains("KEY:\n") else {
+        throw CLIError.message("\(mode.label) leaked Ctrl+J newline to PTY: events=\(client.ptyEvents)")
+    }
+
+    let bsCountBefore = client.ptyEvents.filter { $0 == "BS" }.count
+    for i in 0..<postedDeleteCount {
+        _ = dispatch(.backspace, isDelete: true)
+        if i == 0 {
+            let bsCountAfterFirst = client.ptyEvents.filter { $0 == "BS" }.count
+            guard bsCountAfterFirst == bsCountBefore, client.marked.isEmpty else {
+                throw CLIError.message("\(mode.label) delete #1 must clear placeholder without sending BS: marked='\(client.marked)' events=\(client.ptyEvents)")
+            }
+        }
+    }
+
+    let emittedBSCount = client.ptyEvents.filter { $0 == "BS" }.count - bsCountBefore
+    guard emittedBSCount == 9 else {
+        throw CLIError.message("\(mode.label) expected exactly 9 BS events after placeholder clear, got \(emittedBSCount)")
+    }
+    guard client.remoteLine == "git push ", client.marked.isEmpty else {
+        throw CLIError.message("\(mode.label) unexpected line/marked after deletes: line='\(client.remoteLine)' marked='\(client.marked)'")
+    }
+
+    let queuedFastKey = engine.handle(.character("x", modifiers: []))
+    guard queuedFastKey.handled else {
+        throw CLIError.message("\(mode.label) fast key during deletion must be queued")
+    }
+
+    client.beginEvent()
+    let sentinelOut = engine.handle(.syntheticSentinel(keyUp: false))
+    apply(sentinelOut.effects)
+    client.finishEvent(handled: sentinelOut.handled)
+    _ = engine.handle(.syntheticSentinel(keyUp: true))
+
+    guard client.remoteLine == "git push しておいてx" else {
+        throw CLIError.message("\(mode.label) FIFO delete+sentinel+replay failed: expected 'git push しておいてx', got '\(client.remoteLine)'")
+    }
+    guard engine.buffer.text == "x" else {
+        throw CLIError.message("\(mode.label) buffer after queued key replay failed: expected 'x', got '\(engine.buffer.text)'")
+    }
+
+    let firstBS = client.ptyEvents.firstIndex(of: "BS") ?? -1
+    let firstInsert = client.ptyEvents.firstIndex(of: "INSERT:しておいて") ?? -1
+    guard firstBS >= 0 && firstInsert > firstBS else {
+        throw CLIError.message("\(mode.label) PTY ordering violation: events=\(client.ptyEvents)")
+    }
+
+    _ = dispatch(.controlJ, isControlOnly: true, fallbackText: "\n")
+    guard postedDeleteCount == 2 else {
+        throw CLIError.message("\(mode.label) expected 2 posted deletes for 'x' (+ placeholder), got \(postedDeleteCount)")
+    }
+    for _ in 0..<postedDeleteCount {
+        _ = dispatch(.backspace, isDelete: true)
+    }
+    client.beginEvent()
+    let sentinel2 = engine.handle(.syntheticSentinel(keyUp: false))
+    apply(sentinel2.effects)
+    client.finishEvent(handled: sentinel2.handled)
+    _ = dispatch(.escape)
+    guard client.remoteLine == "git push しておいてx", client.marked.isEmpty else {
+        throw CLIError.message("\(mode.label) Esc restore failed: line='\(client.remoteLine)' marked='\(client.marked)'")
+    }
+    guard !client.ptyEvents.contains("KEY:\n") else {
+        throw CLIError.message("\(mode.label) leaked newline during Esc check: events=\(client.ptyEvents)")
+    }
+}
+
+@MainActor
+private func verifyUntrustedRexNoNewlineLeak(provider: KanaKanjiConversionProvider) throws {
+    let client = SimulatedRexClient(mode: .rexHandleEvent, frame: NSRect(x: 0, y: 0, width: 400, height: 100))
+    let engine = InputSessionEngine(
+        conversionProvider: provider,
+        queryClient: { _ in
+            ClientQueryContext(
+                bundleIdentifier: SimulatedRexClient.Mode.rexHandleEvent.bundleIdentifier,
+                selectedRangeLocation: nil,
+                selectedRangeLength: 0,
+                precedingText: nil,
+                leftContext: ""
+            )
+        },
+        isAccessibilityTrusted: { false }
+    )
+
+    for ch in "test" {
+        client.beginEvent()
+        let out = engine.handle(.character(ch, modifiers: []))
+        client.finishEvent(handled: out.handled, fallbackText: String(ch))
+    }
+
+    client.beginEvent()
+    let trigger = engine.handle(.controlJ)
+    for effect in trigger.effects {
+        if case .setMarkedText(let text, _) = effect {
+            client.setMarkedText(
+                text,
+                selectedRange: NSRange(location: text.utf16.count, length: 0),
+                replacementRange: NSRange(location: NSNotFound, length: 0)
+            )
+        }
+    }
+    client.finishEvent(handled: trigger.handled, isControlOnly: true, fallbackText: "\n")
+
+    guard !client.ptyEvents.contains("KEY:\n"), client.marked.isEmpty else {
+        throw CLIError.message("Untrusted Rex Ctrl+J leaked newline or left marked text: marked='\(client.marked)' events=\(client.ptyEvents)")
     }
 }
 
@@ -385,108 +611,10 @@ func runE2EVerify() throws {
     }
     print("[OK] Cocoa NSTextView E2E: replacementRange, Space/Shift+Space, auto-commit, Esc cancel")
 
-    let rexView = SimulatedRexClient(frame: NSRect(x: 0, y: 0, width: 400, height: 100))
-    let rexEngine = InputSessionEngine(
-        conversionProvider: provider,
-        queryClient: { _ in
-            ClientQueryContext(
-                bundleIdentifier: rexView.simulatedBundleID,
-                selectedRangeLocation: nil,
-                selectedRangeLength: 0,
-                precedingText: nil,
-                leftContext: ""
-            )
-        },
-        isAccessibilityTrusted: { true }
-    )
-
-    var postedDeleteCount = 0
-    func applyRex(_ effects: [EngineEffect]) {
-        for effect in effects {
-            switch effect {
-            case .postTerminalDeletes(let count, _):
-                postedDeleteCount = count
-            case .setMarkedText(let text, _):
-                rexView.setMarkedText(text, selectedRange: NSRange(location: text.utf16.count, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
-            case .insertText(let text):
-                rexView.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
-            case .replayQueuedEvent(let queued):
-                applyRex(rexEngine.handle(queued).effects)
-            default:
-                break
-            }
-        }
-    }
-
-    func typeRex(_ text: String) {
-        for ch in text {
-            rexView.keyTextAccumulator = []
-            let ev: ImoEvent = ch == " " ? .space(shift: false) : .character(ch, modifiers: [])
-            let out = rexEngine.handle(ev)
-            applyRex(out.effects)
-            if !out.handled {
-                rexView.receiveUnhandledChar(String(ch))
-            }
-            rexView.keyTextAccumulator = nil
-        }
-    }
-
-    typeRex("git push shiteoite")
-    let rexTrigger = rexEngine.handle(.controlJ)
-    applyRex(rexTrigger.effects)
-    guard postedDeleteCount == 9 else {
-        throw CLIError.message("Rex expected 9 posted deletes, got \(postedDeleteCount)")
-    }
-    guard rexView.marked.isEmpty else {
-        throw CLIError.message("Rex marked text must remain empty before sentinel arrives")
-    }
-
-    for _ in 0..<postedDeleteCount {
-        let out = rexEngine.handle(.backspace)
-        applyRex(out.effects)
-        if !out.handled {
-            rexView.receiveUnhandledDelete()
-        }
-    }
-
-    let queuedFastKey = rexEngine.handle(.character("x", modifiers: []))
-    guard queuedFastKey.handled else {
-        throw CLIError.message("Rex fast key during deletion must be queued")
-    }
-
-    let sentinelOut = rexEngine.handle(.syntheticSentinel(keyUp: false))
-    applyRex(sentinelOut.effects)
-    _ = rexEngine.handle(.syntheticSentinel(keyUp: true))
-
-    guard rexView.remoteLine == "git push しておいてx" else {
-        throw CLIError.message("Rex FIFO delete+sentinel+replay failed: expected 'git push しておいてx', got '\(rexView.remoteLine)'")
-    }
-    guard rexEngine.buffer.text == "x" else {
-        throw CLIError.message("Rex buffer after queued key replay failed: expected 'x', got '\(rexEngine.buffer.text)'")
-    }
-
-    let firstBS = rexView.ptyEvents.firstIndex(of: "BS") ?? -1
-    let firstInsert = rexView.ptyEvents.firstIndex(of: "INSERT:しておいて") ?? -1
-    guard firstBS >= 0 && firstInsert > firstBS else {
-        throw CLIError.message("Rex PTY ordering violation: events=\(rexView.ptyEvents)")
-    }
-
-    let rexCancelTrigger = rexEngine.handle(.controlJ)
-    applyRex(rexCancelTrigger.effects)
-    let delCount2 = postedDeleteCount
-    for _ in 0..<delCount2 {
-        let out = rexEngine.handle(.backspace)
-        if !out.handled { rexView.receiveUnhandledDelete() }
-    }
-    let sentinel2 = rexEngine.handle(.syntheticSentinel(keyUp: false))
-    applyRex(sentinel2.effects)
-    let esc2 = rexEngine.handle(.escape)
-    applyRex(esc2.effects)
-    guard rexView.remoteLine == "git push しておいてx" else {
-        throw CLIError.message("Rex Esc restore failed: got '\(rexView.remoteLine)'")
-    }
-
-    print("[OK] Rex/libghostty PTY E2E: FIFO deletes before insertText, queued key replay, auto-commit without drop, Esc restore")
+    try verifyTerminalE2E(mode: .rexHandleEvent, provider: provider)
+    try verifyTerminalE2E(mode: .ghosttyInterpretKeyEvents, provider: provider)
+    try verifyUntrustedRexNoNewlineLeak(provider: provider)
+    print("[OK] Rex/Ghostty PTY E2E: placeholder suppresses Ctrl+J newline, N+1 deletes, queued key replay, Esc restore, untrusted guard")
 }
 
 func main() -> Int32 {
