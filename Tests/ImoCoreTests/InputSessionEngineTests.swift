@@ -464,4 +464,49 @@ struct InputSessionEngineTests {
             #expect(stub.stopCount == 1)
         }
     }
+
+    @Test("Standalone and auto-commit period converts cleanly to Japanese period")
+    func standaloneAndAutoCommitPeriod() {
+        let stub = StubConversionProvider()
+        stub.stubbedResults["shiteoite"] = ["しておいて", "shiteoite"]
+        stub.stubbedResults["."] = ["。", "．", "・", "."]
+
+        var doc = ""
+        let engine = InputSessionEngine(
+            conversionProvider: stub,
+            queryClient: { _ in
+                ClientQueryContext(
+                    bundleIdentifier: "com.apple.TextEdit",
+                    selectedRangeLocation: doc.utf16.count,
+                    selectedRangeLength: 0,
+                    precedingText: doc,
+                    leftContext: ""
+                )
+            },
+            isAccessibilityTrusted: { true }
+        )
+
+        doc = "."
+        _ = engine.handle(.character(".", modifiers: []))
+        let standalone = engine.handle(.controlJ)
+        #expect(standalone.handled)
+        #expect(standalone.effects.contains(.setMarkedText(text: "。", replacementRange: TextReplacementRange(location: 0, length: 1))))
+        _ = engine.handle(.returnKey)
+
+        doc = "shiteoite"
+        for ch in "shiteoite" {
+            _ = engine.handle(.character(ch, modifiers: []))
+        }
+        _ = engine.handle(.controlJ)
+        let autoCommitPeriod = engine.handle(.character(".", modifiers: []))
+        #expect(autoCommitPeriod.handled)
+        #expect(autoCommitPeriod.effects.contains(.insertText("しておいて")))
+        #expect(autoCommitPeriod.effects.contains(.insertText(".")))
+        #expect(engine.buffer.text == ".")
+
+        doc = "しておいて."
+        let convertPeriod = engine.handle(.controlJ)
+        #expect(convertPeriod.handled)
+        #expect(convertPeriod.effects.contains(.setMarkedText(text: "。", replacementRange: TextReplacementRange(location: 5, length: 1))))
+    }
 }

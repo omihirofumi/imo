@@ -63,4 +63,27 @@ struct ConversionIntegrationTests {
         #expect(longer.candidates.first?.contains("便利") == true)
         #expect(longer.candidates.first?.contains("変換") == true)
     }
+
+    @Test("Converts standalone punctuation deterministically without Zenzai")
+    func convertsStandalonePunctuationDeterministically() {
+        let period = Self.provider.convert(romaji: ".")
+        #expect(period.candidates == ["。", "．", "・", "."])
+        #expect(!period.usedZenzai)
+
+        let comma = Self.provider.convert(romaji: ",")
+        #expect(comma.candidates.first == "、")
+        #expect(!comma.usedZenzai)
+
+        let question = Self.provider.convert(romaji: "?")
+        #expect(question.candidates.first == "？")
+        #expect(!question.usedZenzai)
+
+        let exclamation = Self.provider.convert(romaji: "!")
+        #expect(exclamation.candidates.first == "！")
+        #expect(!exclamation.usedZenzai)
+
+        let ellipsis = Self.provider.convert(romaji: "...")
+        #expect(ellipsis.candidates.first == "…")
+        #expect(!ellipsis.usedZenzai)
+    }
 }

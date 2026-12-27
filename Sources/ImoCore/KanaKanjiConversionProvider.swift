@@ -207,6 +207,24 @@ public final class KanaKanjiConversionProvider: ConversionProviding {
         let hiragana = composingText.convertTarget
         let katakana = Self.hiraganaToKatakana(hiragana)
 
+        let hasAlphanumeric = romaji.unicodeScalars.contains { scalar in
+            (0x61...0x7A).contains(scalar.value) || (0x30...0x39).contains(scalar.value)
+        }
+        if !hasAlphanumeric {
+            // Skip Zenzai inference on pure punctuation so output stays deterministic and low-latency.
+            let candidates = Self.punctuationOnlyCandidates(for: romaji, mappedJapanese: hiragana)
+            lastCandidateObjects = Array(repeating: nil, count: candidates.count)
+            let elapsed = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
+            return ConversionResultSet(
+                candidates: candidates,
+                originalRomaji: romaji,
+                hiragana: hiragana,
+                katakana: katakana,
+                usedZenzai: false,
+                elapsedMilliseconds: elapsed
+            )
+        }
+
         let memoryDir = learningDirectoryURL ?? sharedContainerURL
         let zenzaiMode: ConvertRequestOptions.ZenzaiMode
         if let modelURL {
@@ -310,5 +328,25 @@ public final class KanaKanjiConversionProvider: ConversionProviding {
 
     public static func hiraganaToKatakana(_ text: String) -> String {
         text.applyingTransform(.hiraganaToKatakana, reverse: false) ?? text
+    }
+
+    private static func punctuationOnlyCandidates(for romaji: String, mappedJapanese: String) -> [String] {
+        let raw: [String]
+        switch romaji {
+        case ".":
+            raw = ["。", "．", "・", "."]
+        case ",":
+            raw = ["、", "，", ","]
+        case "?":
+            raw = ["？", "?"]
+        case "!":
+            raw = ["！", "!"]
+        case "...":
+            raw = ["…", "。。。", "..."]
+        default:
+            raw = [mappedJapanese, romaji]
+        }
+        var seen = Set<String>()
+        return raw.filter { !$0.isEmpty && seen.insert($0).inserted }
     }
 }

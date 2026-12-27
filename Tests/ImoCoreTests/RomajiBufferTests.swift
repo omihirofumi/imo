@@ -16,7 +16,7 @@ struct RomajiBufferTests {
         #expect(buffer.text == "3tsu")
     }
 
-    @Test("Handles intra-phrase hyphen and punctuation only when non-empty")
+    @Test("Records standalone punctuation while keeping leading hyphen excluded")
     func handlesIntraPhraseSymbols() {
         var buffer = RomajiBuffer()
         buffer.record(character: "-")
@@ -29,9 +29,15 @@ struct RomajiBufferTests {
         buffer.recordString("kore.")
         #expect(buffer.text == "mo-doresu,kore.")
 
+        for (symbol, expected) in [(".", "."), (",", ","), ("?", "?"), ("!", "!")] {
+            buffer.reset()
+            buffer.recordString(symbol)
+            #expect(buffer.text == expected)
+        }
+
         buffer.reset()
-        buffer.record(character: ".")
-        #expect(buffer.isEmpty)
+        buffer.recordString("./nihongo")
+        #expect(buffer.text == "nihongo")
     }
 
     @Test("Handles apostrophe only immediately after n for disambiguation")

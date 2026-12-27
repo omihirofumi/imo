@@ -474,12 +474,58 @@ private func verifyTerminalE2E(mode: SimulatedRexClient.Mode, provider: KanaKanj
     let sentinel2 = engine.handle(.syntheticSentinel(keyUp: false))
     apply(sentinel2.effects)
     client.finishEvent(handled: sentinel2.handled)
-    _ = dispatch(.escape)
+    let esc2 = dispatch(.escape)
+    _ = esc2
     guard client.remoteLine == "git push しておいてx", client.marked.isEmpty else {
         throw CLIError.message("\(mode.label) Esc restore failed: line='\(client.remoteLine)' marked='\(client.marked)'")
     }
     guard !client.ptyEvents.contains("KEY:\n") else {
         throw CLIError.message("\(mode.label) leaked newline during Esc check: events=\(client.ptyEvents)")
+    }
+
+    _ = dispatch(.character(".", modifiers: []), fallbackText: ".")
+    _ = dispatch(.controlJ, isControlOnly: true, fallbackText: "\n")
+    guard postedDeleteCount == 2 else {
+        throw CLIError.message("\(mode.label) expected 2 posted deletes for '.', got \(postedDeleteCount)")
+    }
+    for _ in 0..<postedDeleteCount {
+        _ = dispatch(.backspace, isDelete: true)
+    }
+    client.beginEvent()
+    let periodSentinel = engine.handle(.syntheticSentinel(keyUp: false))
+    apply(periodSentinel.effects)
+    client.finishEvent(handled: periodSentinel.handled)
+    _ = dispatch(.returnKey)
+    guard client.remoteLine == "git push しておいてx。" else {
+        throw CLIError.message("\(mode.label) standalone '.' conversion failed: got '\(client.remoteLine)'")
+    }
+
+    for ch in "shiteoite" {
+        _ = dispatch(.character(ch, modifiers: []), fallbackText: String(ch))
+    }
+    _ = dispatch(.controlJ, isControlOnly: true, fallbackText: "\n")
+    for _ in 0..<postedDeleteCount {
+        _ = dispatch(.backspace, isDelete: true)
+    }
+    client.beginEvent()
+    let phraseSentinel = engine.handle(.syntheticSentinel(keyUp: false))
+    apply(phraseSentinel.effects)
+    client.finishEvent(handled: phraseSentinel.handled)
+    _ = dispatch(.character(".", modifiers: []), fallbackText: ".")
+    _ = dispatch(.controlJ, isControlOnly: true, fallbackText: "\n")
+    guard postedDeleteCount == 2 else {
+        throw CLIError.message("\(mode.label) expected 2 posted deletes for auto-committed '.', got \(postedDeleteCount)")
+    }
+    for _ in 0..<postedDeleteCount {
+        _ = dispatch(.backspace, isDelete: true)
+    }
+    client.beginEvent()
+    let autoPeriodSentinel = engine.handle(.syntheticSentinel(keyUp: false))
+    apply(autoPeriodSentinel.effects)
+    client.finishEvent(handled: autoPeriodSentinel.handled)
+    _ = dispatch(.returnKey)
+    guard client.remoteLine == "git push しておいてx。しておいて。" else {
+        throw CLIError.message("\(mode.label) auto-commit '.' conversion failed: got '\(client.remoteLine)'")
     }
 }
 
@@ -609,12 +655,29 @@ func runE2EVerify() throws {
     guard textView.string == "git push しておいてa" else {
         throw CLIError.message("Cocoa Esc cancel failed: expected 'git push しておいてa', got '\(textView.string)'")
     }
-    print("[OK] Cocoa NSTextView E2E: replacementRange, Space/Shift+Space, auto-commit, Esc cancel")
+
+    typeCocoa(".")
+    let cocoaPeriod = cocoaEngine.handle(.controlJ)
+    applyCocoa(cocoaPeriod.effects)
+    guard textView.string == "git push しておいてa。" else {
+        throw CLIError.message("Cocoa standalone '.' conversion failed: got '\(textView.string)'")
+    }
+    applyCocoa(cocoaEngine.handle(.returnKey).effects)
+
+    typeCocoa("shiteoite")
+    applyCocoa(cocoaEngine.handle(.controlJ).effects)
+    applyCocoa(cocoaEngine.handle(.character(".", modifiers: [])).effects)
+    applyCocoa(cocoaEngine.handle(.controlJ).effects)
+    guard textView.string == "git push しておいてa。しておいて。" else {
+        throw CLIError.message("Cocoa auto-commit '.' conversion failed: got '\(textView.string)'")
+    }
+    applyCocoa(cocoaEngine.handle(.returnKey).effects)
+    print("[OK] Cocoa NSTextView E2E: replacementRange, Space/Shift+Space, auto-commit, Esc cancel, standalone '.'")
 
     try verifyTerminalE2E(mode: .rexHandleEvent, provider: provider)
     try verifyTerminalE2E(mode: .ghosttyInterpretKeyEvents, provider: provider)
     try verifyUntrustedRexNoNewlineLeak(provider: provider)
-    print("[OK] Rex/Ghostty PTY E2E: placeholder suppresses Ctrl+J newline, N+1 deletes, queued key replay, Esc restore, untrusted guard")
+    print("[OK] Rex/Ghostty PTY E2E: placeholder suppresses Ctrl+J newline, N+1 deletes, queued key replay, Esc restore, untrusted guard, standalone '.'")
 }
 
 func main() -> Int32 {

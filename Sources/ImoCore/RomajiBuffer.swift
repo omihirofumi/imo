@@ -39,10 +39,12 @@ public struct RomajiBuffer: Sendable, Equatable {
         let value = scalar.value
         let isLowercaseASCII = (0x61...0x7A).contains(value)
         let isDigit = (0x30...0x39).contains(value)
-        let isIntraPhraseSymbol = !text.isEmpty && (character == "-" || character == "," || character == "." || character == "?" || character == "!")
+        let isPunctuation = character == "." || character == "," || character == "?" || character == "!"
+        // Keep leading hyphen excluded so CLI flags like -nihongo do not convert to ー.
+        let isIntraPhraseHyphen = !text.isEmpty && character == "-"
         let isDisambiguatingApostrophe = character == "'" && text.last == "n"
 
-        if isLowercaseASCII || isDigit || isIntraPhraseSymbol || isDisambiguatingApostrophe {
+        if isLowercaseASCII || isDigit || isPunctuation || isIntraPhraseHyphen || isDisambiguatingApostrophe {
             if text.unicodeScalars.count >= maxCapacity {
                 text.removeFirst()
             }
