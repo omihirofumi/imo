@@ -1,4 +1,4 @@
-.PHONY: build test fetch-model setup-cert install doctor e2e-verify
+.PHONY: build test fetch-model setup-cert install doctor e2e-verify package-release
 
 build:
 	./scripts/build-app.sh
@@ -20,3 +20,6 @@ doctor:
 
 e2e-verify:
 	swift run -c release ImoCtl e2e-verify
+
+package-release:
+	./scripts/package-release.sh $(VERSION)
