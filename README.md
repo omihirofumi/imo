@@ -43,6 +43,13 @@ make doctor
 
 ターミナル（Rex 等）での後置削除に `CGEvent` 送出を使うため、初回のみ「システム設定 > プライバシーとセキュリティ > アクセシビリティ」で `~/Library/Input Methods/Imo.app` を有効化してください。
 
+アドホック署名では再ビルドのたびに `cdhash` が変わり、`install.sh` が古い権限を自動リセットするため再許可が必要になります。再ビルド後もアクセシビリティ権限を維持したい場合は、一度だけローカル自己署名証明書を作成してから `make install` を実行してください。
+
+```sh
+make setup-cert
+make install
+```
+
 `hx-imed`（`org.nix-community.home.hx-imed`）が稼働していると `Ctrl + J` を先に横取りするため、併用時は停止してください。
 
 ```sh

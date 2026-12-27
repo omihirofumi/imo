@@ -1,4 +1,4 @@
-.PHONY: build test fetch-model install doctor e2e-verify
+.PHONY: build test fetch-model setup-cert install doctor e2e-verify
 
 build:
 	./scripts/build-app.sh
@@ -8,6 +8,9 @@ test:
 
 fetch-model:
 	./scripts/fetch-model.sh
+
+setup-cert:
+	./scripts/setup-codesign-cert.sh
 
 install: build
 	./scripts/install.sh

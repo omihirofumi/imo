@@ -14,7 +14,15 @@ if [[ ! -d "${BIN_DIR}" ]]; then
 fi
 
 BUNDLE_ID="io.github.omihirofumi.inputmethod.Imo"
-SIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
+DEFAULT_CERT_NAME="Imo Local Code Signing"
+if [[ -n "${CODESIGN_IDENTITY+x}" ]]; then
+  SIGN_IDENTITY="${CODESIGN_IDENTITY}"
+elif security find-identity -v -p codesigning 2>/dev/null | grep -q "${DEFAULT_CERT_NAME}"; then
+  SIGN_IDENTITY="${DEFAULT_CERT_NAME}"
+else
+  SIGN_IDENTITY="-"
+fi
+echo "Using code-signing identity: ${SIGN_IDENTITY}"
 
 if [[ -d "${REPO_ROOT}/build/${APP_NAME}" ]]; then
   "${LSREGISTER}" -u "${REPO_ROOT}/build/${APP_NAME}" 2>/dev/null || true

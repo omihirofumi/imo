@@ -5,6 +5,11 @@ import os
 
 public enum ImoEventMapper {
     public static func map(event: NSEvent) -> ImoEvent {
+        // IMKClient_Modern strips CGEventField.eventSourceUserData across XPC, so detect the F20 sentinel by keyCode first.
+        if (event.type == .keyDown || event.type == .keyUp) && event.keyCode == TerminalEventPoster.sentinelKeyCode {
+            return .syntheticSentinel(keyUp: event.type == .keyUp)
+        }
+
         let userData = event.cgEvent?.getIntegerValueField(.eventSourceUserData) ?? 0
         if userData == TerminalEventPoster.deleteEventTag {
             return .syntheticDelete(keyUp: event.type == .keyUp)
@@ -167,6 +172,9 @@ private final class ImoControllerState {
         client?.overrideKeyboard(withKeyboardNamed: "com.apple.keylayout.ABC")
         let output = engine.handle(.activate)
         applyEffects(output.effects, client: client)
+        if engine.state == .passthrough {
+            candidatePanel.hide()
+        }
     }
 
     func deactivate(client: (any IMKTextInput)?) {
@@ -182,6 +190,17 @@ private final class ImoControllerState {
         cancelDeleteTimeout()
         let output = engine.handle(.commitComposition)
         applyEffects(output.effects, client: resolvedClient)
+    }
+
+    func cancelComposition(client: (any IMKTextInput)?) {
+        let resolvedClient = client ?? activeClient
+        cancelDeleteTimeout()
+        let output = engine.handle(.cancelComposition)
+        applyEffects(output.effects, client: resolvedClient)
+    }
+
+    func hidePalettes() {
+        candidatePanel.hide()
     }
 
     func handle(event: NSEvent, client: (any IMKTextInput)?) -> Bool {
@@ -253,6 +272,7 @@ private final class ImoControllerState {
             switch effect {
             case .setMarkedText(let text, let replacementRange):
                 cancelDeleteTimeout()
+                Self.logger.info("Applying marked text (nativeReplacement=\(replacementRange != nil))")
                 let attributed = NSAttributedString(
                     string: text,
                     attributes: [
@@ -272,6 +292,23 @@ private final class ImoControllerState {
                 guard let client else { continue }
                 var lineRect = NSRect.zero
                 _ = client.attributes(forCharacterIndex: 0, lineHeightRectangle: &lineRect)
+                if lineRect == .zero {
+                    let marked = client.markedRange()
+                    let selected = client.selectedRange()
+                    let location: Int
+                    if marked.location != NSNotFound {
+                        location = marked.location
+                    } else if selected.location != NSNotFound {
+                        location = selected.location
+                    } else {
+                        location = 0
+                    }
+                    var actualRange = NSRange(location: NSNotFound, length: 0)
+                    lineRect = client.firstRect(
+                        forCharacterRange: NSRange(location: location, length: 0),
+                        actualRange: &actualRange
+                    )
+                }
                 candidatePanel.update(
                     candidates: displayState.candidates,
                     selectedIndex: displayState.selectedIndex,
@@ -283,6 +320,7 @@ private final class ImoControllerState {
                 candidatePanel.hide()
 
             case .postTerminalDeletes(let count, _):
+                Self.logger.info("Posting \(count) terminal delete events + F20 sentinel")
                 scheduleDeleteTimeout()
                 if !TerminalEventPoster.postDeletesAndSentinel(count: count) {
                     cancelDeleteTimeout()
@@ -347,7 +385,8 @@ public final class ImoInputController: IMKInputController {
     }
 
     public override func recognizedEvents(_ sender: Any!) -> Int {
-        Int(NSEvent.EventTypeMask([.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown]).rawValue)
+        // Omitting mouse masks lets IMK call commitComposition: synchronously before click selection changes.
+        Int(NSEvent.EventTypeMask.keyDown.rawValue)
     }
 
     public override func activateServer(_ sender: Any!) {
@@ -375,6 +414,22 @@ public final class ImoInputController: IMKInputController {
             state.commitComposition(client: senderRef as? any IMKTextInput)
         }
         super.commitComposition(sender)
+    }
+
+    public override func cancelComposition() {
+        // Skipping super avoids IMK calling originalString:/insertText: over already-discarded text.
+        let state = self.state
+        MainActor.assumeIsolated {
+            state.cancelComposition(client: nil)
+        }
+    }
+
+    public override func hidePalettes() {
+        let state = self.state
+        MainActor.assumeIsolated {
+            state.hidePalettes()
+        }
+        super.hidePalettes()
     }
 
     public override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {

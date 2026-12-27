@@ -38,6 +38,7 @@ public enum ImoEvent: Sendable, Equatable {
     case activate
     case deactivate
     case commitComposition
+    case cancelComposition
     case terminalDeleteTimeout
 }
 
@@ -188,7 +189,7 @@ public final class InputSessionEngine {
             lastCommittedContext = ""
             return EngineOutput(handled: false)
 
-        case .activate, .deactivate, .commitComposition:
+        case .activate, .deactivate, .commitComposition, .cancelComposition:
             buffer.reset()
             lastCommittedContext = ""
             return EngineOutput(handled: false)
@@ -282,6 +283,15 @@ public final class InputSessionEngine {
             }
             return EngineOutput(handled: false)
 
+        // IMKClient_Modern strips CGEventField.eventSourceUserData across XPC, so synthetic deletes arrive as plain .backspace.
+        case .backspace where remainingDeletes > 0:
+            state = .deletingTerminalRomaji(
+                remainingDeletes: remainingDeletes - 1,
+                session: session,
+                pendingEvents: pendingEvents
+            )
+            return EngineOutput(handled: false)
+
         case .syntheticSentinel(let keyUp):
             if keyUp {
                 return EngineOutput(handled: true)
@@ -296,7 +306,25 @@ public final class InputSessionEngine {
             }
             return EngineOutput(handled: true, effects: effects)
 
-        case .terminalDeleteTimeout, .deactivate, .commitComposition:
+        case .terminalDeleteTimeout:
+            if remainingDeletes == 0 {
+                state = .composing(session)
+                var effects: [EngineEffect] = [
+                    .setMarkedText(text: session.selectedCandidate, replacementRange: nil),
+                    .showCandidates(session.displayState),
+                ]
+                for queued in pendingEvents {
+                    effects.append(.replayQueuedEvent(queued))
+                }
+                return EngineOutput(handled: false, effects: effects)
+            }
+            state = .passthrough
+            buffer.reset()
+            lastCommittedContext = ""
+            conversionProvider.stopComposition()
+            return EngineOutput(handled: false, effects: [.stopConversion, .hideCandidates])
+
+        case .deactivate, .commitComposition, .cancelComposition:
             state = .passthrough
             buffer.reset()
             lastCommittedContext = ""
@@ -332,7 +360,7 @@ public final class InputSessionEngine {
         case .controlP, .upArrow:
             return moveSelection(session: &mutableSession, delta: -1)
 
-        case .returnKey, .controlM:
+        case .returnKey, .controlM, .controlJ:
             let committed = session.selectedCandidate
             let index = session.selectedIndex
             conversionProvider.commit(selectedIndex: index)
@@ -447,8 +475,15 @@ public final class InputSessionEngine {
                 ]
             )
 
+        case .cancelComposition:
+            conversionProvider.stopComposition()
+            buffer.reset()
+            lastCommittedContext = ""
+            state = .passthrough
+            return EngineOutput(handled: false, effects: [.stopConversion, .hideCandidates])
+
         case .tab, .leftArrow, .rightArrow, .navigationOrDelete,
-             .otherModifiedKey, .controlH, .controlJ:
+             .otherModifiedKey, .controlH:
             let committed = session.selectedCandidate
             let index = session.selectedIndex
             conversionProvider.commit(selectedIndex: index)

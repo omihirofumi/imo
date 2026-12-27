@@ -20,10 +20,15 @@ public enum TerminalEventPoster {
         _ = AXIsProcessTrustedWithOptions(options)
     }
 
+    // Reusing one private event source avoids leaking a 16 KB SLSEventSourceCreate page per call.
+    @MainActor
+    private static let privateEventSource = CGEventSource(stateID: .privateState)
+
+    @MainActor
     @discardableResult
     public static func postDeletesAndSentinel(count: Int) -> Bool {
         guard count > 0 else { return false }
-        guard let source = CGEventSource(stateID: .privateState) else {
+        guard let source = privateEventSource ?? CGEventSource(stateID: .privateState) else {
             logger.error("Failed to create private CGEventSource")
             return false
         }

@@ -319,7 +319,6 @@ func runE2EVerify() throws {
     let provider = KanaKanjiConversionProvider(learningDirectoryURL: nil)
     provider.warmUp()
 
-    // 1. Verify Cocoa NSTextView native replacementRange flow.
     let textView = NSTextView(frame: NSRect(x: 0, y: 0, width: 400, height: 100))
     let cocoaEngine = InputSessionEngine(
         conversionProvider: provider,
@@ -401,7 +400,6 @@ func runE2EVerify() throws {
     }
     print("[OK] Cocoa NSTextView E2E: replacementRange, Space/Shift+Space, auto-commit, Esc cancel")
 
-    // 2. Verify Rex / libghostty terminal PTY FIFO delete + sentinel + auto-commit flow.
     let rexView = SimulatedRexClient(frame: NSRect(x: 0, y: 0, width: 400, height: 100))
     let rexEngine = InputSessionEngine(
         conversionProvider: provider,
@@ -458,14 +456,12 @@ func runE2EVerify() throws {
         throw CLIError.message("Rex marked text must remain empty before sentinel arrives")
     }
 
-    // Deliver FIFO synthetic deletes, interleave a fast physical key, then deliver sentinel.
     for _ in 0..<postedDeleteCount {
-        let out = rexEngine.handle(.syntheticDelete(keyUp: false))
+        let out = rexEngine.handle(.backspace)
         applyRex(out.effects)
         if !out.handled {
             rexView.receiveUnhandledDelete()
         }
-        _ = rexEngine.handle(.syntheticDelete(keyUp: true))
     }
 
     let queuedFastKey = rexEngine.handle(.character("x", modifiers: []))
@@ -490,12 +486,11 @@ func runE2EVerify() throws {
         throw CLIError.message("Rex PTY ordering violation: events=\(rexView.ptyEvents)")
     }
 
-    // Cancel check on Rex restores original romaji.
     let rexCancelTrigger = rexEngine.handle(.controlJ)
     applyRex(rexCancelTrigger.effects)
     let delCount2 = postedDeleteCount
     for _ in 0..<delCount2 {
-        let out = rexEngine.handle(.syntheticDelete(keyUp: false))
+        let out = rexEngine.handle(.backspace)
         if !out.handled { rexView.receiveUnhandledDelete() }
     }
     let sentinel2 = rexEngine.handle(.syntheticSentinel(keyUp: false))

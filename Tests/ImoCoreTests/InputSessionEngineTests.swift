@@ -200,4 +200,196 @@ struct InputSessionEngineTests {
         #expect(!output.handled)
         #expect(output.effects.isEmpty)
     }
+
+    @Test("Terminal conversion accepts XPC-stripped plain backspace events and queues extras")
+    func terminalAcceptsUntaggedBackspacesOverXPC() {
+        let stub = StubConversionProvider()
+        stub.stubbedResults["shiteoite"] = ["しておいて", "shiteoite"]
+
+        let engine = InputSessionEngine(
+            conversionProvider: stub,
+            queryClient: { _ in
+                ClientQueryContext(
+                    bundleIdentifier: "com.superlogical.rex",
+                    selectedRangeLocation: nil,
+                    selectedRangeLength: 0,
+                    precedingText: nil,
+                    leftContext: ""
+                )
+            },
+            isAccessibilityTrusted: { true }
+        )
+
+        for ch in "shiteoite" {
+            _ = engine.handle(.character(ch, modifiers: []))
+        }
+
+        let trigger = engine.handle(.controlJ)
+        #expect(trigger.handled)
+        #expect(trigger.effects == [.postTerminalDeletes(count: 9, romaji: "shiteoite")])
+
+        for _ in 0..<9 {
+            let bs = engine.handle(.backspace)
+            #expect(!bs.handled)
+            #expect(bs.effects.isEmpty)
+        }
+
+        let extraBS = engine.handle(.backspace)
+        #expect(extraBS.handled)
+        #expect(extraBS.effects.isEmpty)
+
+        let extraChar = engine.handle(.character("x", modifiers: []))
+        #expect(extraChar.handled)
+        #expect(extraChar.effects.isEmpty)
+
+        let sentinel = engine.handle(.syntheticSentinel(keyUp: false))
+        #expect(sentinel.handled)
+        #expect(sentinel.effects.first == .setMarkedText(text: "しておいて", replacementRange: nil))
+        #expect(sentinel.effects.contains(.replayQueuedEvent(.backspace)))
+        #expect(sentinel.effects.contains(.replayQueuedEvent(.character("x", modifiers: []))))
+    }
+
+    @Test("Terminal timeout applies marked text when all deletes finished, otherwise aborts")
+    func terminalTimeoutBehaviorDependsOnRemainingDeletes() {
+        let stub = StubConversionProvider()
+        stub.stubbedResults["abc"] = ["あ", "abc"]
+
+        let engine = InputSessionEngine(
+            conversionProvider: stub,
+            queryClient: { _ in
+                ClientQueryContext(
+                    bundleIdentifier: "com.superlogical.rex",
+                    selectedRangeLocation: nil,
+                    selectedRangeLength: 0,
+                    precedingText: nil,
+                    leftContext: ""
+                )
+            },
+            isAccessibilityTrusted: { true }
+        )
+
+        for ch in "abc" {
+            _ = engine.handle(.character(ch, modifiers: []))
+        }
+        _ = engine.handle(.controlJ)
+        for _ in 0..<3 {
+            _ = engine.handle(.backspace)
+        }
+
+        let recoveredAtZero = engine.handle(.terminalDeleteTimeout)
+        #expect(recoveredAtZero.effects.first == .setMarkedText(text: "あ", replacementRange: nil))
+        guard case .composing = engine.state else {
+            Issue.record("Expected composing state when timeout fires with remainingDeletes == 0")
+            return
+        }
+
+        _ = engine.handle(.escape)
+        for ch in "abc" {
+            _ = engine.handle(.character(ch, modifiers: []))
+        }
+        _ = engine.handle(.controlJ)
+        _ = engine.handle(.backspace)
+
+        let aborted = engine.handle(.terminalDeleteTimeout)
+        #expect(aborted.effects == [.stopConversion, .hideCandidates])
+        #expect(engine.state == .passthrough)
+    }
+
+    @Test("Ctrl+J during composing commits selected candidate without leaking newline")
+    func controlJWhileComposingCommitsAndConsumesEvent() {
+        let stub = StubConversionProvider()
+        stub.stubbedResults["shiteoite"] = ["しておいて", "シテオイテ"]
+
+        let engine = InputSessionEngine(
+            conversionProvider: stub,
+            queryClient: { _ in
+                ClientQueryContext(
+                    bundleIdentifier: "com.superlogical.rex",
+                    selectedRangeLocation: nil,
+                    selectedRangeLength: 0,
+                    precedingText: nil,
+                    leftContext: ""
+                )
+            },
+            isAccessibilityTrusted: { true }
+        )
+
+        for ch in "shiteoite" {
+            _ = engine.handle(.character(ch, modifiers: []))
+        }
+        _ = engine.handle(.controlJ)
+        for _ in 0..<9 {
+            _ = engine.handle(.backspace)
+        }
+        _ = engine.handle(.syntheticSentinel(keyUp: false))
+
+        let commit = engine.handle(.controlJ)
+        #expect(commit.handled)
+        #expect(commit.effects == [
+            .insertText("しておいて"),
+            .commitLearning(selectedIndex: 0),
+            .stopConversion,
+            .hideCandidates,
+        ])
+        #expect(engine.state == .passthrough)
+        #expect(engine.lastCommittedContext == "しておいて")
+        #expect(stub.committedIndices == [0])
+        #expect(stub.stopCount == 1)
+    }
+
+    @Test("cancelComposition cleans up active sessions without inserting text")
+    func cancelCompositionResetsAllStates() {
+        let stub = StubConversionProvider()
+        stub.stubbedResults["abc"] = ["あ", "abc"]
+
+        let engine = InputSessionEngine(
+            conversionProvider: stub,
+            queryClient: { _ in
+                ClientQueryContext(
+                    bundleIdentifier: "com.superlogical.rex",
+                    selectedRangeLocation: nil,
+                    selectedRangeLength: 0,
+                    precedingText: nil,
+                    leftContext: ""
+                )
+            },
+            isAccessibilityTrusted: { true }
+        )
+
+        for ch in "abc" {
+            _ = engine.handle(.character(ch, modifiers: []))
+        }
+        let passthroughCancel = engine.handle(.cancelComposition)
+        #expect(!passthroughCancel.handled)
+        #expect(passthroughCancel.effects.isEmpty)
+        #expect(engine.buffer.isEmpty)
+        #expect(engine.lastCommittedContext.isEmpty)
+
+        for ch in "abc" {
+            _ = engine.handle(.character(ch, modifiers: []))
+        }
+        _ = engine.handle(.controlJ)
+        let deletingCancel = engine.handle(.cancelComposition)
+        #expect(!deletingCancel.handled)
+        #expect(deletingCancel.effects == [.stopConversion, .hideCandidates])
+        #expect(engine.state == .passthrough)
+        #expect(stub.stopCount == 1)
+
+        for ch in "abc" {
+            _ = engine.handle(.character(ch, modifiers: []))
+        }
+        _ = engine.handle(.controlJ)
+        for _ in 0..<3 {
+            _ = engine.handle(.backspace)
+        }
+        _ = engine.handle(.syntheticSentinel(keyUp: false))
+        let composingCancel = engine.handle(.cancelComposition)
+        #expect(!composingCancel.handled)
+        #expect(composingCancel.effects == [.stopConversion, .hideCandidates])
+        #expect(engine.state == .passthrough)
+        #expect(engine.buffer.isEmpty)
+        #expect(engine.lastCommittedContext.isEmpty)
+        #expect(stub.committedIndices.isEmpty)
+        #expect(stub.stopCount == 2)
+    }
 }

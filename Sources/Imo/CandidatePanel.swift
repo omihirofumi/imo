@@ -138,12 +138,39 @@ public final class CandidatePanel {
     }
 
     private func calculateOrigin(anchorRect: NSRect, panelSize: NSSize) -> NSPoint {
-        let screen = NSScreen.screens.first { $0.frame.intersects(anchorRect) }
-            ?? NSScreen.main
-            ?? NSScreen.screens.first
+        let gap: CGFloat = 4
+        let isValidAnchor = !anchorRect.isNull
+            && !anchorRect.isInfinite
+            && anchorRect.origin.x.isFinite
+            && anchorRect.origin.y.isFinite
+            && anchorRect.size.width.isFinite
+            && anchorRect.size.height.isFinite
+        let standardized = isValidAnchor ? anchorRect.standardized : .zero
+        let effectiveAnchor: NSRect
+        let screen: NSScreen?
+
+        if !isValidAnchor || standardized == .zero {
+            let mouse = NSEvent.mouseLocation
+            screen = NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) }
+                ?? NSScreen.main
+                ?? NSScreen.screens.first
+            effectiveAnchor = NSRect(x: mouse.x, y: mouse.y, width: 1, height: 1)
+        } else {
+            let probeRect = NSRect(
+                x: standardized.minX,
+                y: standardized.minY,
+                width: max(standardized.width, 1),
+                height: max(standardized.height, 1)
+            )
+            screen = NSScreen.screens.first { $0.frame.intersects(probeRect) }
+                ?? NSScreen.main
+                ?? NSScreen.screens.first
+            effectiveAnchor = standardized
+        }
+
         let visibleFrame = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
 
-        var x = anchorRect.minX
+        var x = effectiveAnchor.minX
         if x + panelSize.width > visibleFrame.maxX {
             x = visibleFrame.maxX - panelSize.width
         }
@@ -151,10 +178,12 @@ public final class CandidatePanel {
             x = visibleFrame.minX
         }
 
-        let gap: CGFloat = 4
-        var y = anchorRect.minY - panelSize.height - gap
+        var y = effectiveAnchor.minY - panelSize.height - gap
         if y < visibleFrame.minY {
-            y = anchorRect.maxY + gap
+            y = effectiveAnchor.maxY + gap
+        }
+        if y < visibleFrame.minY {
+            y = visibleFrame.minY
         }
         if y + panelSize.height > visibleFrame.maxY {
             y = max(visibleFrame.minY, visibleFrame.maxY - panelSize.height)

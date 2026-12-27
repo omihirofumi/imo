@@ -15,6 +15,13 @@ fi
 "${REPO_ROOT}/scripts/build-app.sh"
 
 mkdir -p "${DEST_DIR}"
+OLD_SIGN_INFO=""
+OLD_CDHASH=""
+if [[ -d "${DEST_APP}" ]]; then
+  OLD_SIGN_INFO="$(codesign -dvvv "${DEST_APP}" 2>&1 || true)"
+  OLD_CDHASH="$(printf '%s\n' "${OLD_SIGN_INFO}" | awk -F= '/^CDHash=/{print $2; exit}' || true)"
+fi
+
 pkill -x Imo 2>/dev/null || true
 rm -rf "${DEST_APP}"
 cp -R "${STAGING_APP}" "${DEST_APP}"
@@ -22,7 +29,17 @@ cp -R "${STAGING_APP}" "${DEST_APP}"
 rm -rf "${STAGING_DIR}"
 
 codesign --verify --deep --strict "${DEST_APP}"
+# Register before tccutil reset so LaunchServices can resolve the bundle identifier.
 "${LSREGISTER}" -f "${DEST_APP}"
+NEW_SIGN_INFO="$(codesign -dvvv "${DEST_APP}" 2>&1 || true)"
+NEW_CDHASH="$(printf '%s\n' "${NEW_SIGN_INFO}" | awk -F= '/^CDHash=/{print $2; exit}' || true)"
+if { printf '%s\n' "${OLD_SIGN_INFO}" | grep -q "Signature=adhoc" \
+     || printf '%s\n' "${NEW_SIGN_INFO}" | grep -q "Signature=adhoc"; } \
+   && [[ -n "${OLD_CDHASH}" ]] \
+   && [[ "${OLD_CDHASH}" != "${NEW_CDHASH}" ]]; then
+  echo "Ad-hoc signature changed (${OLD_CDHASH} -> ${NEW_CDHASH}); resetting stale Accessibility approval..."
+  tccutil reset Accessibility io.github.omihirofumi.inputmethod.Imo
+fi
 "${DEST_APP}/Contents/MacOS/Imo" --self-check
 
 open -g "${DEST_APP}"
