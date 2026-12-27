@@ -63,6 +63,10 @@ let package = Package(
                 .linkedFramework("InputMethodKit"),
                 .linkedFramework("Carbon"),
                 .linkedFramework("ApplicationServices"),
+                .unsafeFlags([
+                    "-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Imo.app/Contents/Frameworks",
+                    "-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Applications/Imo.app/Contents/Frameworks",
+                ]),
             ]
         ),
         .testTarget(

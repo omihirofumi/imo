@@ -77,14 +77,20 @@ public final class KanaKanjiConversionProvider: ConversionProviding {
     }
 
     private static func resolveBundledDictionaryURLs() -> (dictionaryURL: URL, emojiURL: URL?)? {
-        guard let resourceURL = Bundle.main.resourceURL else {
-            return nil
+        var resourceDirs: [URL] = []
+        if let resourceURL = Bundle.main.resourceURL {
+            resourceDirs.append(resourceURL)
         }
-        let bundleURL = resourceURL.appendingPathComponent(defaultDictionaryBundleName, isDirectory: true)
-        let candidateRoots = [
-            bundleURL,
-            bundleURL.appendingPathComponent("Contents/Resources", isDirectory: true),
-        ]
+        if let execDir = Bundle.main.executableURL?.deletingLastPathComponent() {
+            resourceDirs.append(execDir.appendingPathComponent("../Imo.app/Contents/Resources", isDirectory: true).standardizedFileURL)
+            resourceDirs.append(execDir.appendingPathComponent("../Applications/Imo.app/Contents/Resources", isDirectory: true).standardizedFileURL)
+        }
+        var candidateRoots: [URL] = []
+        for resourceURL in resourceDirs {
+            let bundleURL = resourceURL.appendingPathComponent(defaultDictionaryBundleName, isDirectory: true)
+            candidateRoots.append(bundleURL)
+            candidateRoots.append(bundleURL.appendingPathComponent("Contents/Resources", isDirectory: true))
+        }
         for root in candidateRoots {
             let dictionaryURL = root.appendingPathComponent("Dictionary", isDirectory: true)
             if FileManager.default.fileExists(atPath: dictionaryURL.path) {
