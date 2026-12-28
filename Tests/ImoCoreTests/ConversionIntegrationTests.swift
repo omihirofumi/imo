@@ -6,7 +6,7 @@ import Testing
 @Suite("KanaKanjiConversionProvider", .serialized)
 struct ConversionIntegrationTests {
     static let provider: KanaKanjiConversionProvider = {
-        let provider = KanaKanjiConversionProvider(learningDirectoryURL: nil)
+        let provider = KanaKanjiConversionProvider(learningDirectoryURL: nil, userDictionaryURL: nil)
         provider.warmUp()
         return provider
     }()
@@ -85,5 +85,29 @@ struct ConversionIntegrationTests {
         let ellipsis = Self.provider.convert(romaji: "...")
         #expect(ellipsis.candidates.first == "…")
         #expect(!ellipsis.usedZenzai)
+    }
+
+    @Test("Applies user dictionary entries with exact priority, LOUDS multi-clause segmentation, and live reload")
+    func appliesUserDictionaryAndLiveReload() throws {
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("imo-conversion-dict-test-\(UUID().uuidString).tsv", isDirectory: false)
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+
+        let store = UserDictionaryStore(fileURL: tempURL)
+        try store.add(try UserDictionaryEntry(reading: "いも", word: "Imo", partOfSpeech: .properNoun))
+        try store.add(try UserDictionaryEntry(reading: "おみひろふみ", word: "大見博史", partOfSpeech: .personName))
+        try store.add(try UserDictionaryEntry(reading: "k8s", word: "Kubernetes", partOfSpeech: .properNoun))
+
+        let provider = KanaKanjiConversionProvider(learningDirectoryURL: nil, userDictionaryURL: tempURL)
+        #expect(provider.convert(romaji: "imo").candidates.first == "Imo")
+        #expect(provider.convert(romaji: "imouto").candidates.first == "妹")
+        #expect(provider.convert(romaji: "omihirofumidesu").candidates.first == "大見博史です")
+        #expect(provider.convert(romaji: "k8s").candidates.first == "Kubernetes")
+
+        try store.add(try UserDictionaryEntry(reading: "ぷるりく", word: "Pull Request"))
+        #expect(provider.convert(romaji: "pururiku").candidates.first == "Pull Request")
+
+        try store.remove(reading: "imo")
+        #expect(provider.convert(romaji: "imo").candidates.first != "Imo")
     }
 }

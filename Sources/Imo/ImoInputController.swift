@@ -46,6 +46,8 @@ public enum ImoEventMapper {
             case 45: return .controlN
             case 35: return .controlP
             case 46: return .controlM
+            case 15: return .controlR
+            case 5: return .controlG
             case 33: return .controlBracketLeft
             default: break
             }
@@ -56,11 +58,19 @@ public enum ImoEventMapper {
                 case "n": return .controlN
                 case "p": return .controlP
                 case "m": return .controlM
+                case "r": return .controlR
+                case "g": return .controlG
                 case "[": return .controlBracketLeft
                 default: break
                 }
             }
             return .otherModifiedKey
+        }
+
+        if modifiers == [.command],
+           keyCode == 9 || event.charactersIgnoringModifiers?.lowercased() == "v"
+        {
+            return .commandV
         }
 
         switch keyCode {
@@ -99,12 +109,20 @@ public final class ImoRuntimeEnvironment {
 
     public let conversionProvider: KanaKanjiConversionProvider
     public let candidatePanel: CandidatePanel
+    private var userDictionaryWindowController: UserDictionaryWindowController?
     private var controllers = NSHashTable<ImoInputController>.weakObjects()
     private var mouseMonitor: Any?
 
     private init() {
         self.conversionProvider = KanaKanjiConversionProvider()
         self.candidatePanel = CandidatePanel()
+    }
+
+    public func openUserDictionary() {
+        if userDictionaryWindowController == nil {
+            userDictionaryWindowController = UserDictionaryWindowController()
+        }
+        userDictionaryWindowController?.showWindow()
     }
 
     public func register(controller: ImoInputController) {
@@ -150,6 +168,7 @@ private final class ImoControllerState {
     init(
         conversionProvider: any ConversionProviding,
         candidatePanel: CandidatePanel,
+        userDictionaryStore: UserDictionaryStore = UserDictionaryStore(),
         isAccessibilityTrusted: @escaping () -> Bool
     ) {
         self.candidatePanel = candidatePanel
@@ -164,7 +183,14 @@ private final class ImoControllerState {
                     leftContext: ""
                 )
             },
-            isAccessibilityTrusted: isAccessibilityTrusted
+            isAccessibilityTrusted: isAccessibilityTrusted,
+            registerUserWord: { reading, word in
+                let entry = try UserDictionaryEntry(reading: reading, word: word)
+                try userDictionaryStore.add(entry)
+            },
+            readClipboardText: {
+                NSPasteboard.general.string(forType: .string)
+            }
         )
     }
 
@@ -302,6 +328,16 @@ private final class ImoControllerState {
                 )
                 scheduleAnchorRefreshes(for: client)
 
+            case .showRegistration(let registrationState):
+                guard let client else { continue }
+                let lineRect = resolveCandidateAnchorRect(for: client)
+                candidatePanel.updateRegistration(
+                    state: registrationState,
+                    anchorRect: lineRect,
+                    clientWindowLevel: client.windowLevel()
+                )
+                scheduleAnchorRefreshes(for: client)
+
             case .hideCandidates:
                 cancelAnchorRefreshes()
                 candidatePanel.hide()
@@ -359,10 +395,13 @@ private final class ImoControllerState {
         let delaysMs = [25, 90]
         anchorRefreshWorkItems = delaysMs.map { delayMs in
             let item = DispatchWorkItem { [weak self] in
-                guard let self,
-                      case .composing = self.engine.state,
-                      self.candidatePanel.isVisible
-                else {
+                guard let self, self.candidatePanel.isVisible else {
+                    return
+                }
+                switch self.engine.state {
+                case .composing, .registering:
+                    break
+                default:
                     return
                 }
                 let refreshed = self.resolveCandidateAnchorRect(for: client)
@@ -524,6 +563,25 @@ public final class ImoInputController: IMKInputController {
         nonisolated(unsafe) let senderRef = sender
         return MainActor.assumeIsolated {
             state.handle(event: eventRef, client: senderRef as? any IMKTextInput)
+        }
+    }
+
+    public override func menu() -> NSMenu! {
+        let menu = NSMenu(title: "Imo")
+        let item = NSMenuItem(
+            title: "ユーザ辞書...",
+            action: #selector(openUserDictionary(_:)),
+            keyEquivalent: ""
+        )
+        // TextInputMenuAgent dispatches menu actions to the active controller via doCommandBySelector:.
+        item.target = self
+        menu.addItem(item)
+        return menu
+    }
+
+    @objc public func openUserDictionary(_ sender: Any?) {
+        MainActor.assumeIsolated {
+            ImoRuntimeEnvironment.shared.openUserDictionary()
         }
     }
 

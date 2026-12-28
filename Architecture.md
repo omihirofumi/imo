@@ -8,17 +8,18 @@
 
 | ターゲット | 役割 |
 | --- | --- |
-| `ImoCore` | `InputSessionEngine`, `RomajiBuffer`, `ClientStrategy`, `KanaKanjiConversionProvider` を持つ純粋ロジック層（IMK 非依存でテスト可能） |
-| `Imo` | InputMethodKit 本体。`ImoInputController`, `ImoEventMapper`, `TerminalEventPoster`, `CandidatePanel` を提供 |
-| `ImoCtl` | 登録・診断・E2E 検証 CLI（`generate-icon`, `register`, `doctor`, `e2e-verify`） |
+| `ImoCore` | `InputSessionEngine`, `RomajiBuffer`, `ClientStrategy`, `KanaKanjiConversionProvider`, `UserDictionaryStore` を持つ純粋ロジック層（IMK 非依存でテスト可能） |
+| `Imo` | InputMethodKit 本体。`ImoInputController`, `ImoEventMapper`, `TerminalEventPoster`, `CandidatePanel`, `UserDictionaryWindowController` を提供 |
+| `ImoCtl` | 登録・辞書管理・診断・E2E 検証 CLI（`generate-icon`, `register`, `dict`, `doctor`, `e2e-verify`） |
 
 ## 状態機械
 
-`InputSessionEngine` は 3 つの状態で動作する。
+`InputSessionEngine` は 4 つの状態で動作する。
 
 - `.passthrough`: 全キーを `handled: false` でアプリへ素通しし、対象 ASCII 文字だけ `RomajiBuffer` に記録する。`activateServer` 時は `com.apple.keylayout.ABC` を指定して US 配列入力を固定する。
 - `.deletingTerminalRomaji`: `Ctrl + J` 直後にプレースホルダーの未確定文字列（`\u{200B}`）を設定して Ghostty / Rex の `0x0A` 漏洩を防ぎつつ、`N + 1` 個の合成削除と `kVK_F20` センチネルの完了を待つ状態。先頭 1 個目の削除でプレースホルダーを消去し、残り `N` 個を PTY へ通す。余分な打鍵はキューに退避し、センチネル受信後に未確定表示を出してから順再生する。250ms タイムアウト時は、プレースホルダー消去と `N` 個の削除がすべて終わっていれば未確定表示へ進み、未完了なら（必要ならプレースホルダーも消去して）`.passthrough` へ安全に復帰する。
-- `.composing`: 候補選択中。`Space` / `Ctrl + N` / `Down`、`Shift + Space` / `Ctrl + P` / `Up` で候補を移動する。`Enter` / `Ctrl + M` / `Ctrl + J` で確定して `handled: true` を返し、`0x0A` の漏洩を防ぐ。
+- `.composing`: 候補選択中。`Space` / `Ctrl + N` / `Down`、`Shift + Space` / `Ctrl + P` / `Up` で候補を移動し、末尾候補の次へ進むか `Ctrl + R` を押すと `.registering` へ移る。`Enter` / `Ctrl + M` / `Ctrl + J` で確定して `handled: true` を返し、`0x0A` の漏洩を防ぐ。
+- `.registering`: SKK 方式のインライン辞書登録中。クライアントのフォーカスを奪わない非アクティブ `CandidatePanel` と `▼<よみ>【<単語>】` の未確定表示で入力を受け、英大文字・空白・記号・`Cmd + V` ペースト・末尾ローマ字に対する再帰的な `Ctrl + J` かな漢字変換を処理する。`Enter` / `Ctrl + M` で `UserDictionaryStore` へ保存して即座に確定挿入し、`Esc` / `Ctrl + [` / `Ctrl + G` または空入力での `Enter` で元の `.composing` へ戻る。
 
 ## クライアント別の置換戦略
 
@@ -45,6 +46,8 @@
 ## 変換パイプライン
 
 `KanaKanjiConversionProvider` が `AzooKeyKanaKanjiConverter`（同梱辞書）と `Zenzai`（`zenz-v3.1-small.gguf` / Metal GPU）で一括変換する。モデルファイルは `~/Library/Application Support/Imo/Models/` に別ダウンロードし、未配置または検証失敗時は辞書のみの変換へフォールバックする。
+
+`UserDictionaryStore` が `~/.config/imo/dictionary.tsv`（または `$XDG_CONFIG_HOME/imo/dictionary.tsv` / `IMO_USER_DICTIONARY_PATH`）を読み書きし、ファイル指紋（`dev` / `ino` / `mtime` / `size`）の変化を検知すると `KanaKanjiConversionProvider` が一時ディレクトリのリビジョンを切り替えて `"user"` LOUDS 辞書を再構築・再読み込みする。これにより、`dynamicUserDictionary` だけでは枝刈りされる長い未登録語でも文節分割と Zenzai の辞書プロンプトに参加できる。`UserDictionaryWindowController` は `IMKInputController.menu()` の「ユーザ辞書...」から開く。
 
 ## 候補パネルとライフサイクル
 

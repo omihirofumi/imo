@@ -3,6 +3,7 @@ import Testing
 
 private final class StubConversionProvider: ConversionProviding {
     var stubbedResults: [String: [String]] = [:]
+    var stubbedHiragana: [String: String] = [:]
     var lastLeftContext: String = ""
     var committedIndices: [Int] = []
     var stopCount: Int = 0
@@ -13,7 +14,7 @@ private final class StubConversionProvider: ConversionProviding {
         return ConversionResultSet(
             candidates: candidates,
             originalRomaji: romaji,
-            hiragana: romaji,
+            hiragana: stubbedHiragana[romaji] ?? romaji,
             katakana: romaji,
             usedZenzai: false,
             elapsedMilliseconds: 0.1
@@ -590,5 +591,170 @@ struct InputSessionEngineTests {
         ])
         #expect(engine.state == .passthrough)
         #expect(engine.buffer.text == "0")
+    }
+
+    @Test("Cycling past the last candidate enters SKK registration with recursive conversion and commits")
+    func skkEndOfCandidatesRegistrationWithRecursiveConversion() {
+        let stub = StubConversionProvider()
+        stub.stubbedResults["omihirofumi"] = ["候補1", "候補2"]
+        stub.stubbedHiragana["omihirofumi"] = "おみひろふみ"
+        stub.stubbedResults["oomi"] = ["大見", "近江"]
+        stub.stubbedResults["hirofumi"] = ["博文", "博史", "裕史"]
+
+        var registered: [(String, String)] = []
+        let engine = InputSessionEngine(
+            conversionProvider: stub,
+            queryClient: { buffer in
+                ClientQueryContext(
+                    bundleIdentifier: "com.apple.TextEdit",
+                    selectedRangeLocation: buffer.utf16Count,
+                    selectedRangeLength: 0,
+                    precedingText: buffer.text,
+                    leftContext: ""
+                )
+            },
+            isAccessibilityTrusted: { true },
+            registerUserWord: { reading, word in
+                registered.append((reading, word))
+            }
+        )
+
+        for ch in "omihirofumi" {
+            _ = engine.handle(.character(ch, modifiers: []))
+        }
+        _ = engine.handle(.controlJ)
+        _ = engine.handle(.space(shift: false))
+        let enterReg = engine.handle(.space(shift: false))
+        #expect(enterReg.handled)
+        #expect(enterReg.effects == [
+            .setMarkedText(text: "▼おみひろふみ【】", replacementRange: nil),
+            .showRegistration(RegistrationDisplayState(
+                targetReading: "おみひろふみ",
+                committedWord: "",
+                subConversion: nil,
+                errorMessage: nil
+            )),
+        ])
+
+        for ch in "oomi" {
+            _ = engine.handle(.character(ch, modifiers: []))
+        }
+        let sub1 = engine.handle(.controlJ)
+        #expect(sub1.effects.contains(.setMarkedText(text: "▼おみひろふみ【大見】", replacementRange: nil)))
+        let sub1Commit = engine.handle(.returnKey)
+        #expect(sub1Commit.effects.contains(.setMarkedText(text: "▼おみひろふみ【大見】", replacementRange: nil)))
+        #expect(registered.isEmpty)
+
+        for ch in "hirofumi" {
+            _ = engine.handle(.character(ch, modifiers: []))
+        }
+        let sub2 = engine.handle(.controlJ)
+        #expect(sub2.effects.contains(.setMarkedText(text: "▼おみひろふみ【大見博文】", replacementRange: nil)))
+        let sub2Pick = engine.handle(.character("2", modifiers: []))
+        #expect(sub2Pick.effects.contains(.setMarkedText(text: "▼おみひろふみ【大見博史】", replacementRange: nil)))
+        #expect(registered.isEmpty)
+
+        let finish = engine.handle(.returnKey)
+        #expect(finish.handled)
+        #expect(finish.effects == [
+            .insertText("大見博史"),
+            .stopConversion,
+            .hideCandidates,
+        ])
+        #expect(registered.count == 1)
+        #expect(registered[0].0 == "おみひろふみ")
+        #expect(registered[0].1 == "大見博史")
+        #expect(engine.state == .passthrough)
+        #expect(engine.lastCommittedContext == "大見博史")
+    }
+
+    @Test("Ctrl+R enters SKK registration supporting uppercase, spaces, paste, Esc return, and error display")
+    func ctrlRRegistrationEditingCancelAndErrors() {
+        let stub = StubConversionProvider()
+        stub.stubbedResults["pururiku"] = ["プルリク", "ぷるりく"]
+        stub.stubbedHiragana["pururiku"] = "ぷるりく"
+
+        var shouldFail = true
+        var clipboard: String? = "Request\n"
+        var registered: [(String, String)] = []
+        let engine = InputSessionEngine(
+            conversionProvider: stub,
+            queryClient: { buffer in
+                ClientQueryContext(
+                    bundleIdentifier: "com.superlogical.rex",
+                    selectedRangeLocation: nil,
+                    selectedRangeLength: 0,
+                    precedingText: nil,
+                    leftContext: ""
+                )
+            },
+            isAccessibilityTrusted: { true },
+            registerUserWord: { reading, word in
+                if shouldFail {
+                    throw UserDictionaryError.readOnlyDestination("/nix/store/dict.tsv")
+                }
+                registered.append((reading, word))
+            },
+            readClipboardText: { clipboard }
+        )
+
+        for ch in "pururiku" {
+            _ = engine.handle(.character(ch, modifiers: []))
+        }
+        _ = engine.handle(.controlJ)
+        for _ in 0..<9 {
+            _ = engine.handle(.backspace)
+        }
+        _ = engine.handle(.syntheticSentinel(keyUp: false))
+
+        let openReg = engine.handle(.controlR)
+        #expect(openReg.handled)
+        #expect(openReg.effects.first == .setMarkedText(text: "▼ぷるりく【】", replacementRange: nil))
+
+        let emptyReturn = engine.handle(.returnKey)
+        #expect(emptyReturn.handled)
+        #expect(emptyReturn.effects.first == .setMarkedText(text: "プルリク", replacementRange: nil))
+        guard case .composing = engine.state else {
+            Issue.record("Expected empty Enter in registration to return to composing")
+            return
+        }
+
+        _ = engine.handle(.controlR)
+        for ch in "Pull" {
+            _ = engine.handle(.character(ch, modifiers: ch.isUppercase ? [.shift] : []))
+        }
+        _ = engine.handle(.space(shift: false))
+        let pasted = engine.handle(.commandV)
+        #expect(pasted.effects.contains(.setMarkedText(text: "▼ぷるりく【Pull Request】", replacementRange: nil)))
+
+        let failedSave = engine.handle(.returnKey)
+        #expect(failedSave.handled)
+        guard case .registering(let errReg) = engine.state else {
+            Issue.record("Expected registration error to stay in .registering")
+            return
+        }
+        #expect(errReg.errorMessage?.contains("readOnly") == true || errReg.errorMessage?.contains("書き込みできない") == true)
+
+        let escaped = engine.handle(.escape)
+        #expect(escaped.handled)
+        #expect(escaped.effects.first == .setMarkedText(text: "プルリク", replacementRange: nil))
+        guard case .composing = engine.state else {
+            Issue.record("Expected Esc in registration to return to composing")
+            return
+        }
+
+        shouldFail = false
+        clipboard = "Pull Request"
+        _ = engine.handle(.controlR)
+        _ = engine.handle(.commandV)
+        let saved = engine.handle(.returnKey)
+        #expect(saved.effects == [
+            .insertText("Pull Request"),
+            .stopConversion,
+            .hideCandidates,
+        ])
+        #expect(registered.count == 1)
+        #expect(registered[0].0 == "ぷるりく")
+        #expect(registered[0].1 == "Pull Request")
     }
 }

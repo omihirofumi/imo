@@ -77,10 +77,7 @@ public final class CandidatePanel {
         let pageEnd = min(pageStart + InputSessionEngine.candidatePageSize, candidates.count)
         let visibleSlice = Array(candidates[pageStart..<pageEnd])
 
-        for view in stackView.arrangedSubviews {
-            stackView.removeArrangedSubview(view)
-            view.removeFromSuperview()
-        }
+        clearStack()
 
         var maxTextWidth: CGFloat = 140
         let font = NSFont.systemFont(ofSize: 14)
@@ -121,7 +118,192 @@ public final class CandidatePanel {
             + 16
             + Self.verticalPadding * 2
 
-        let panelSize = NSSize(width: width, height: height)
+        presentPanel(size: NSSize(width: width, height: height), anchorRect: anchorRect, clientWindowLevel: clientWindowLevel)
+    }
+
+    public func updateRegistration(
+        state: RegistrationDisplayState,
+        anchorRect: NSRect,
+        clientWindowLevel: CGWindowLevel
+    ) {
+        clearStack()
+
+        let badgeLabel = NSTextField(labelWithString: "辞書登録")
+        badgeLabel.font = NSFont.systemFont(ofSize: 10, weight: .semibold)
+        badgeLabel.textColor = .white
+
+        let badgeView = NSView()
+        badgeView.wantsLayer = true
+        badgeView.layer?.backgroundColor = NSColor.controlAccentColor.cgColor
+        badgeView.layer?.cornerRadius = 4
+        badgeView.translatesAutoresizingMaskIntoConstraints = false
+        badgeLabel.translatesAutoresizingMaskIntoConstraints = false
+        badgeView.addSubview(badgeLabel)
+        NSLayoutConstraint.activate([
+            badgeLabel.leadingAnchor.constraint(equalTo: badgeView.leadingAnchor, constant: 6),
+            badgeLabel.trailingAnchor.constraint(equalTo: badgeView.trailingAnchor, constant: -6),
+            badgeLabel.topAnchor.constraint(equalTo: badgeView.topAnchor, constant: 2),
+            badgeLabel.bottomAnchor.constraint(equalTo: badgeView.bottomAnchor, constant: -2),
+        ])
+
+        let readingText = "よみ: \(state.targetReading)"
+        let readingFont = NSFont.systemFont(ofSize: 12, weight: .medium)
+        let readingLabel = NSTextField(labelWithString: readingText)
+        readingLabel.font = readingFont
+        readingLabel.textColor = .labelColor
+        readingLabel.lineBreakMode = .byTruncatingTail
+        readingLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let headerRow = NSStackView(views: [badgeView, readingLabel])
+        headerRow.orientation = .horizontal
+        headerRow.alignment = .centerY
+        headerRow.spacing = 6
+        headerRow.translatesAutoresizingMaskIntoConstraints = false
+        stackView.addArrangedSubview(headerRow)
+        NSLayoutConstraint.activate([
+            headerRow.widthAnchor.constraint(equalTo: stackView.widthAnchor),
+            headerRow.heightAnchor.constraint(equalToConstant: 20),
+        ])
+
+        let inputBox = RegistrationInputBoxView(
+            committedWord: state.committedWord,
+            subCandidate: state.subConversion.flatMap { sub -> String? in
+                guard !sub.candidates.isEmpty else { return nil }
+                let clamped = max(0, min(sub.selectedIndex, sub.candidates.count - 1))
+                return sub.candidates[clamped]
+            }
+        )
+        inputBox.translatesAutoresizingMaskIntoConstraints = false
+        stackView.addArrangedSubview(inputBox)
+        NSLayoutConstraint.activate([
+            inputBox.widthAnchor.constraint(equalTo: stackView.widthAnchor),
+            inputBox.heightAnchor.constraint(equalToConstant: 28),
+        ])
+
+        let previewString = state.committedWord + (state.subConversion.flatMap { sub -> String? in
+            guard !sub.candidates.isEmpty else { return nil }
+            let clamped = max(0, min(sub.selectedIndex, sub.candidates.count - 1))
+            return sub.candidates[clamped]
+        } ?? "")
+        let inputFont = NSFont.systemFont(ofSize: 13)
+        var maxWidth: CGFloat = 300
+        let readingWidth = (readingText as NSString).size(withAttributes: [.font: readingFont]).width + 80
+        let previewWidth = (previewString as NSString).size(withAttributes: [.font: inputFont]).width + 44
+        maxWidth = max(maxWidth, readingWidth, previewWidth)
+
+        var subRowsHeight: CGFloat = 0
+        if let sub = state.subConversion, !sub.candidates.isEmpty {
+            let clampedIndex = max(0, min(sub.selectedIndex, sub.candidates.count - 1))
+            let pageStart = (clampedIndex / InputSessionEngine.candidatePageSize) * InputSessionEngine.candidatePageSize
+            let pageEnd = min(pageStart + InputSessionEngine.candidatePageSize, sub.candidates.count)
+            let visibleSlice = Array(sub.candidates[pageStart..<pageEnd])
+            let font = NSFont.systemFont(ofSize: 14)
+
+            for (offset, candidate) in visibleSlice.enumerated() {
+                let absoluteIndex = pageStart + offset
+                let measured = (candidate as NSString).size(withAttributes: [.font: font]).width
+                maxWidth = max(maxWidth, measured + 68)
+                let row = CandidateRowView(
+                    indexText: "\(offset + 1)",
+                    candidateText: candidate,
+                    isSelected: absoluteIndex == clampedIndex,
+                    font: font
+                )
+                row.translatesAutoresizingMaskIntoConstraints = false
+                stackView.addArrangedSubview(row)
+                NSLayoutConstraint.activate([
+                    row.widthAnchor.constraint(equalTo: stackView.widthAnchor),
+                    row.heightAnchor.constraint(equalToConstant: Self.rowHeight),
+                ])
+                subRowsHeight += Self.rowHeight + stackView.spacing
+            }
+
+            let counter = NSTextField(labelWithString: "\(clampedIndex + 1) / \(sub.candidates.count)")
+            counter.font = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .regular)
+            counter.textColor = .secondaryLabelColor
+            counter.alignment = .right
+            counter.translatesAutoresizingMaskIntoConstraints = false
+            stackView.addArrangedSubview(counter)
+            NSLayoutConstraint.activate([
+                counter.widthAnchor.constraint(equalTo: stackView.widthAnchor),
+                counter.heightAnchor.constraint(equalToConstant: 14),
+            ])
+            subRowsHeight += 14 + stackView.spacing
+        }
+
+        var errorHeight: CGFloat = 0
+        if let errorMessage = state.errorMessage, !errorMessage.isEmpty {
+            let errorFont = NSFont.systemFont(ofSize: 11)
+            let errorLabel = NSTextField(labelWithString: errorMessage)
+            errorLabel.font = errorFont
+            errorLabel.textColor = .systemRed
+            errorLabel.lineBreakMode = .byTruncatingTail
+            errorLabel.translatesAutoresizingMaskIntoConstraints = false
+            stackView.addArrangedSubview(errorLabel)
+            NSLayoutConstraint.activate([
+                errorLabel.widthAnchor.constraint(equalTo: stackView.widthAnchor),
+                errorLabel.heightAnchor.constraint(equalToConstant: 16),
+            ])
+            errorHeight = 16 + stackView.spacing
+            let errWidth = (errorMessage as NSString).size(withAttributes: [.font: errorFont]).width + 24
+            maxWidth = max(maxWidth, errWidth)
+        }
+
+        let hintText = state.subConversion == nil
+            ? "Ctrl+J: かな漢字変換 / Enter: 登録 / Esc: 戻る"
+            : "Space・1-9: 候補選択 / Enter: 部分確定 / Esc: 戻す"
+        let hintFont = NSFont.systemFont(ofSize: 10)
+        let hintLabel = NSTextField(labelWithString: hintText)
+        hintLabel.font = hintFont
+        hintLabel.textColor = .secondaryLabelColor
+        hintLabel.alignment = .left
+        hintLabel.lineBreakMode = .byTruncatingTail
+        hintLabel.translatesAutoresizingMaskIntoConstraints = false
+        stackView.addArrangedSubview(hintLabel)
+        NSLayoutConstraint.activate([
+            hintLabel.widthAnchor.constraint(equalTo: stackView.widthAnchor),
+            hintLabel.heightAnchor.constraint(equalToConstant: 14),
+        ])
+        let hintWidth = (hintText as NSString).size(withAttributes: [.font: hintFont]).width + 24
+        maxWidth = max(maxWidth, hintWidth)
+
+        let width = min(max(maxWidth, 280), 460)
+        let height = Self.verticalPadding * 2
+            + 20 + stackView.spacing
+            + 28 + stackView.spacing
+            + subRowsHeight
+            + errorHeight
+            + 14
+
+        presentPanel(size: NSSize(width: width, height: height), anchorRect: anchorRect, clientWindowLevel: clientWindowLevel)
+    }
+
+    public func renderSnapshotPNG(to outputURL: URL) throws {
+        visualEffectView.frame = NSRect(origin: .zero, size: currentPanelSize)
+        visualEffectView.layoutSubtreeIfNeeded()
+        let bounds = visualEffectView.bounds
+        guard let rep = visualEffectView.bitmapImageRepForCachingDisplay(in: bounds) else {
+            throw UserDictionaryError.ioError("Failed to allocate bitmap representation")
+        }
+        visualEffectView.cacheDisplay(in: bounds, to: rep)
+        guard let pngData = rep.representation(using: .png, properties: [:]) else {
+            throw UserDictionaryError.ioError("Failed to encode PNG snapshot")
+        }
+        try FileManager.default.createDirectory(
+            at: outputURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try pngData.write(to: outputURL)
+    }
+
+    private func clearStack() {
+        for view in stackView.arrangedSubviews {
+            stackView.removeArrangedSubview(view)
+            view.removeFromSuperview()
+        }
+    }
+
+    private func presentPanel(size panelSize: NSSize, anchorRect: NSRect, clientWindowLevel: CGWindowLevel) {
         currentPanelSize = panelSize
         let levelRaw = max(
             Int(clientWindowLevel) + 1,
@@ -209,6 +391,69 @@ public final class CandidatePanel {
         }
 
         return NSPoint(x: x, y: y)
+    }
+}
+
+private final class RegistrationInputBoxView: NSView {
+    init(committedWord: String, subCandidate: String?) {
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.cornerRadius = 5
+        layer?.backgroundColor = NSColor.quaternaryLabelColor.cgColor
+        layer?.borderWidth = 0.5
+        layer?.borderColor = NSColor.separatorColor.cgColor
+
+        let font = NSFont.systemFont(ofSize: 13)
+        let textField = NSTextField(labelWithString: "")
+        textField.lineBreakMode = .byTruncatingHead
+        textField.translatesAutoresizingMaskIntoConstraints = false
+
+        if committedWord.isEmpty && (subCandidate == nil || subCandidate?.isEmpty == true) {
+            textField.stringValue = "登録する単語を入力..."
+            textField.font = font
+            textField.textColor = .placeholderTextColor
+        } else {
+            let attributed = NSMutableAttributedString()
+            if !committedWord.isEmpty {
+                attributed.append(NSAttributedString(
+                    string: committedWord,
+                    attributes: [
+                        .font: font,
+                        .foregroundColor: NSColor.labelColor,
+                    ]
+                ))
+            }
+            if let subCandidate, !subCandidate.isEmpty {
+                attributed.append(NSAttributedString(
+                    string: subCandidate,
+                    attributes: [
+                        .font: font,
+                        .foregroundColor: NSColor.controlAccentColor,
+                        .underlineStyle: NSUnderlineStyle.single.rawValue,
+                    ]
+                ))
+            }
+            attributed.append(NSAttributedString(
+                string: "▏",
+                attributes: [
+                    .font: font,
+                    .foregroundColor: NSColor.controlAccentColor,
+                ]
+            ))
+            textField.attributedStringValue = attributed
+        }
+
+        addSubview(textField)
+        NSLayoutConstraint.activate([
+            textField.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+            textField.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+            textField.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
     }
 }
 

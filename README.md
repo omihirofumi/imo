@@ -45,13 +45,51 @@ make doctor
 
 ### 変換中
 
-- `Space` / `Ctrl + N` / `Down`: 次候補
+- `Space` / `Ctrl + N` / `Down`: 次候補（末尾候補の次で辞書登録モードへ移行）
 - `Shift + Space` / `Ctrl + P` / `Up`: 前候補
 - `1` - `9`: 表示中ページの該当番号の候補を確定
 - `Enter` / `Ctrl + M` / `Ctrl + J`: 候補を確定
-- `Esc` / `Ctrl + [`: キャンセルして元の半角ローマ字へ戻す
+- `Ctrl + R`: 辞書登録モードへ移行
+- `Esc` / `Ctrl + [` / `Ctrl + G`: キャンセルして元の半角ローマ字へ戻す
 - `Backspace`: 未確定文字列を消去して通常状態へ戻る
 - 印字可能 ASCII キー（`1` - `9` を除く）: 候補を確定しつつ、その文字を入力して次バッファへ記録
+
+### 辞書登録モード（SKK 方式）
+
+- 元アプリにフォーカスを保ったまま、未確定表示 `▼<よみ>【<単語>】` とカーソル直下の登録パネルで単語を入力
+- 英大文字・空白・記号をそのまま入力でき、`Cmd + V` でクリップボードから貼り付け可能
+- `Ctrl + J`: 入力末尾のローマ字を再帰変換（`Space` / `Shift + Space` / `Ctrl + N` / `Ctrl + P` / `Up` / `Down` / `1` - `9` / `Enter` / `Esc` で選択・確定・戻し）
+- `Enter` / `Ctrl + M`: ユーザ辞書へ保存し、その場で確定挿入（未入力時は候補選択へ戻る）
+- `Esc` / `Ctrl + [` / `Ctrl + G`: 登録を中止して候補選択へ戻る
+
+## ユーザ辞書
+
+`~/.config/imo/dictionary.tsv`（`$XDG_CONFIG_HOME` が絶対パスで設定されている場合は `$XDG_CONFIG_HOME/imo/dictionary.tsv`、`IMO_USER_DICTIONARY_PATH` が設定されている場合はそのパス）に UTF-8 TSV で単語を登録できます。変更は変換時に自動で再読み込みされます。
+
+```tsv
+# よみ<TAB>単語[<TAB>品詞]
+いも	Imo
+おおみ	大見	姓
+おみひろふみ	大見博史	人名
+ghq	~/ghq	記号
+```
+
+品詞を省略した場合は `固有名詞` になります。利用できる品詞は `固有名詞`, `一般名詞`, `人名`, `姓`, `名`, `組織`, `地名`, `記号`（および `noun`, `person`, `surname`, `given_name`, `org`, `place`, `symbol` などの別名）です。
+
+### CLI での操作
+
+```sh
+ImoCtl dict path
+ImoCtl dict add omihirofumi 大見博史 --pos 人名
+ImoCtl dict list
+ImoCtl dict remove omihirofumi 大見博史
+```
+
+`--file <path>` を付けると任意の辞書ファイルを対象にできます。
+
+### GUI での操作
+
+入力メニューの `Imo` から「ユーザ辞書...」を選ぶと、一覧確認・追加・削除・再読み込みができるウィンドウが開きます。よみ欄にはローマ字（例: `oomi`）またはかなを入力できます。
 
 ## アーキテクチャ
 

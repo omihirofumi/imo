@@ -326,6 +326,18 @@ func runDoctor() -> Int32 {
         print("[WARN] Accessibility (current process): not trusted (note: macOS tracks TCC per-app; toggle Imo.app ON in System Settings > Privacy & Security > Accessibility for terminal CGEvent Backspace)")
     }
 
+    let dictStore = UserDictionaryStore()
+    if FileManager.default.fileExists(atPath: dictStore.fileURL.path) {
+        let snapshot = dictStore.load()
+        if snapshot.warnings.isEmpty {
+            print("[OK] User dictionary: \(dictStore.fileURL.path) (\(snapshot.entries.count) entries)")
+        } else {
+            print("[WARN] User dictionary has \(snapshot.warnings.count) malformed line(s): \(dictStore.fileURL.path) (\(snapshot.entries.count) valid entries)")
+        }
+    } else {
+        print("[OK] User dictionary: \(dictStore.fileURL.path) (not created yet)")
+    }
+
     return hasFailure ? 1 : 0
 }
 
@@ -694,9 +706,201 @@ private func verifyUntrustedRexNoNewlineLeak(provider: KanaKanjiConversionProvid
 }
 
 @MainActor
+private func verifyUserDictionaryE2E() throws {
+    let tempURL = FileManager.default.temporaryDirectory
+        .appendingPathComponent("imo-e2e-dict-\(UUID().uuidString).tsv", isDirectory: false)
+    defer {
+        try? FileManager.default.removeItem(at: tempURL)
+    }
+
+    let store = UserDictionaryStore(fileURL: tempURL)
+    try store.add(try UserDictionaryEntry(reading: "おみひろふみ", word: "大見博史", partOfSpeech: .personName))
+    try store.add(try UserDictionaryEntry(reading: "いも", word: "Imo", partOfSpeech: .properNoun))
+    try store.add(try UserDictionaryEntry(reading: "ghq", word: "/Users/hirofumiomi/ghq", partOfSpeech: .symbol))
+
+    let provider = KanaKanjiConversionProvider(learningDirectoryURL: nil, userDictionaryURL: tempURL)
+    let engine = InputSessionEngine(
+        conversionProvider: provider,
+        queryClient: { buffer in
+            ClientQueryContext(
+                bundleIdentifier: "com.apple.TextEdit",
+                selectedRangeLocation: buffer.utf16Count,
+                selectedRangeLength: 0,
+                precedingText: buffer.text,
+                leftContext: ""
+            )
+        },
+        isAccessibilityTrusted: { true },
+        registerUserWord: { reading, word in
+            let entry = try UserDictionaryEntry(reading: reading, word: word)
+            try store.add(entry)
+        }
+    )
+
+    func convertViaEngine(_ romaji: String) -> String? {
+        for ch in romaji {
+            _ = engine.handle(.character(ch, modifiers: []))
+        }
+        let trigger = engine.handle(.controlJ)
+        var topCandidate: String?
+        for effect in trigger.effects {
+            if case .setMarkedText(let text, _) = effect {
+                topCandidate = text
+            }
+        }
+        _ = engine.handle(.escape)
+        return topCandidate
+    }
+
+    guard let imoResult = convertViaEngine("imo"), imoResult == "Imo" else {
+        throw CLIError.message("User dictionary E2E failed for 'imo': expected 'Imo'")
+    }
+    guard let ghqResult = convertViaEngine("ghq"), ghqResult == "/Users/hirofumiomi/ghq" else {
+        throw CLIError.message("User dictionary E2E failed for 'ghq': expected '/Users/hirofumiomi/ghq'")
+    }
+    guard let nameResult = convertViaEngine("omihirofumidesu"), nameResult == "大見博史です" else {
+        throw CLIError.message("User dictionary E2E failed for 'omihirofumidesu': expected '大見博史です'")
+    }
+
+    try store.add(try UserDictionaryEntry(reading: "ぷるりく", word: "Pull Request"))
+    guard let reloaded = convertViaEngine("pururiku"), reloaded == "Pull Request" else {
+        throw CLIError.message("User dictionary live reload E2E failed for 'pururiku': expected 'Pull Request'")
+    }
+
+    for ch in "mogu" {
+        _ = engine.handle(.character(ch, modifiers: []))
+    }
+    _ = engine.handle(.controlJ)
+    _ = engine.handle(.controlR)
+    for ch in "shiteoite" {
+        _ = engine.handle(.character(ch, modifiers: []))
+    }
+    _ = engine.handle(.controlJ)
+    _ = engine.handle(.returnKey)
+    _ = engine.handle(.returnKey)
+    guard let skkRegistered = convertViaEngine("mogu"), skkRegistered == "しておいて" else {
+        throw CLIError.message("SKK Ctrl+R inline registration E2E failed")
+    }
+
+    for ch in "tako" {
+        _ = engine.handle(.character(ch, modifiers: []))
+    }
+    _ = engine.handle(.controlJ)
+    guard case .composing(let takoSession) = engine.state else {
+        throw CLIError.message("Expected composing state for SKK end-of-candidates check")
+    }
+    for _ in 0..<takoSession.candidates.count {
+        _ = engine.handle(.space(shift: false))
+    }
+    guard case .registering = engine.state else {
+        throw CLIError.message("Expected cycling past last candidate to enter .registering")
+    }
+    for ch in "Tako焼き" {
+        _ = engine.handle(.character(ch, modifiers: ch.isUppercase ? [.shift] : []))
+    }
+    let skkCommit = engine.handle(.returnKey)
+    guard skkCommit.effects.contains(.insertText("Tako焼き")) else {
+        throw CLIError.message("SKK end-of-candidates commit failed")
+    }
+    guard let reloadedTako = convertViaEngine("tako"), reloadedTako == "Tako焼き" else {
+        throw CLIError.message("SKK end-of-candidates persisted word was not prioritized on reload")
+    }
+
+    print("[OK] User dictionary E2E: exact priority, ASCII abbreviation, multi-clause LOUDS, live reload, SKK inline registration")
+}
+
+private func runDictCommand(_ args: [String]) throws {
+    guard let subcommand = args.first else {
+        throw CLIError.message("Usage: ImoCtl dict <path|list|add|remove> [args...] [--file <path>]")
+    }
+
+    var fileURL = UserDictionaryStore.defaultFileURL()
+    var posRaw: String?
+    var positionals: [String] = []
+    var index = 1
+    while index < args.count {
+        let arg = args[index]
+        switch arg {
+        case "--file":
+            guard index + 1 < args.count else {
+                throw CLIError.message("Missing value for --file")
+            }
+            let raw = (args[index + 1] as NSString).expandingTildeInPath
+            fileURL = URL(fileURLWithPath: raw, isDirectory: false)
+            index += 2
+        case "--pos":
+            guard index + 1 < args.count else {
+                throw CLIError.message("Missing value for --pos")
+            }
+            posRaw = args[index + 1]
+            index += 2
+        default:
+            if arg.hasPrefix("-") && subcommand != "add" && subcommand != "remove" {
+                throw CLIError.message("Unknown option: \(arg)")
+            }
+            positionals.append(arg)
+            index += 1
+        }
+    }
+
+    let store = UserDictionaryStore(fileURL: fileURL)
+
+    switch subcommand {
+    case "path":
+        guard positionals.isEmpty else {
+            throw CLIError.message("Usage: ImoCtl dict path [--file <path>]")
+        }
+        print(store.fileURL.path)
+
+    case "list":
+        guard positionals.isEmpty else {
+            throw CLIError.message("Usage: ImoCtl dict list [--file <path>]")
+        }
+        let snapshot = store.load()
+        for entry in snapshot.entries {
+            print("\(entry.reading)\t\(entry.word)\t\(entry.partOfSpeech.rawValue)")
+        }
+        for warning in snapshot.warnings {
+            fputs("WARN line \(warning.lineNumber): \(warning.message)\n", stderr)
+        }
+
+    case "add":
+        guard positionals.count == 2 else {
+            throw CLIError.message("Usage: ImoCtl dict add <reading> <word> [--pos <pos>] [--file <path>]")
+        }
+        let pos: UserDictionaryPartOfSpeech
+        if let posRaw {
+            guard let parsed = UserDictionaryPartOfSpeech.parse(posRaw) else {
+                throw UserDictionaryError.invalidPartOfSpeech(posRaw)
+            }
+            pos = parsed
+        } else {
+            pos = .properNoun
+        }
+        let entry = try UserDictionaryEntry(reading: positionals[0], word: positionals[1], partOfSpeech: pos)
+        let changed = try store.add(entry)
+        let label = changed ? "Added" : "Unchanged"
+        print("\(label): \(entry.reading)\t\(entry.word)\t\(entry.partOfSpeech.rawValue)")
+
+    case "remove":
+        guard positionals.count == 1 || positionals.count == 2 else {
+            throw CLIError.message("Usage: ImoCtl dict remove <reading> [<word>] [--file <path>]")
+        }
+        let targetWord = positionals.count == 2 ? positionals[1] : nil
+        let removed = try store.remove(reading: positionals[0], word: targetWord)
+        for entry in removed {
+            print("Removed: \(entry.reading)\t\(entry.word)\t\(entry.partOfSpeech.rawValue)")
+        }
+
+    default:
+        throw CLIError.message("Unknown dict subcommand: \(subcommand)")
+    }
+}
+
+@MainActor
 func runE2EVerify() throws {
     _ = NSApplication.shared
-    let provider = KanaKanjiConversionProvider(learningDirectoryURL: nil)
+    let provider = KanaKanjiConversionProvider(learningDirectoryURL: nil, userDictionaryURL: nil)
     provider.warmUp()
 
     let textView = NSTextView(frame: NSRect(x: 0, y: 0, width: 400, height: 100))
@@ -822,12 +1026,13 @@ func runE2EVerify() throws {
     }
 
     print("[OK] Rex/Ghostty PTY E2E: placeholder suppresses Ctrl+J newline, N+1 deletes, queued key replay, 1-9 select, Esc restore, untrusted guard, standalone '.'")
+    try verifyUserDictionaryE2E()
 }
 
 func main() -> Int32 {
     let args = Array(CommandLine.arguments.dropFirst())
     guard let command = args.first else {
-        print("Usage: ImoCtl <generate-icon|register|doctor|e2e-verify> [args...]")
+        print("Usage: ImoCtl <generate-icon|register|doctor|e2e-verify|dict> [args...]")
         return 1
     }
 
@@ -850,6 +1055,10 @@ func main() -> Int32 {
 
         case "doctor":
             return runDoctor()
+
+        case "dict":
+            try runDictCommand(Array(args.dropFirst()))
+            return 0
 
         case "e2e-verify":
             let error = MainActor.assumeIsolated { () -> Error? in

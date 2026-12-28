@@ -39,7 +39,14 @@ public final class KanaKanjiConversionProvider: ConversionProviding {
     private let converter: KanaKanjiConverter
     private let modelURL: URL?
     private let learningDirectoryURL: URL?
-    private let sharedContainerURL: URL
+    private let learningFallbackContainerURL: URL
+    private let userDictionaryStore: UserDictionaryStore?
+    private let userDictionaryCacheRootURL: URL
+    private var activeUserDictionaryContainerURL: URL
+    private var userDictionaryRevision: UInt64 = 0
+    private var lastUserDictionaryFingerprint: UserDictionaryFileFingerprint?
+    private var exactUserWordsByRuby: [String: [String]] = [:]
+    private let charIDMap: [Character: UInt8]?
     private let textReplacer: TextReplacer
     public let usesBundledDictionary: Bool
     private var lastCandidateObjects: [Candidate?] = []
@@ -47,9 +54,11 @@ public final class KanaKanjiConversionProvider: ConversionProviding {
     public init(
         modelURL: URL? = KanaKanjiConversionProvider.defaultZenzaiModelURL(),
         learningDirectoryURL: URL? = KanaKanjiConversionProvider.defaultLearningDirectoryURL(),
+        userDictionaryURL: URL? = UserDictionaryStore.defaultFileURL(),
         preloadDictionary: Bool = true
     ) {
-        if let bundled = Self.resolveBundledDictionaryURLs() {
+        let bundled = Self.resolveBundledDictionaryURLs()
+        if let bundled {
             self.converter = KanaKanjiConverter(dictionaryURL: bundled.dictionaryURL, preloadDictionary: preloadDictionary)
             if let emojiURL = bundled.emojiURL {
                 self.textReplacer = TextReplacer { emojiURL }
@@ -62,6 +71,15 @@ public final class KanaKanjiConversionProvider: ConversionProviding {
             self.textReplacer = .withDefaultEmojiDictionary()
             self.usesBundledDictionary = false
         }
+        // Resolve after converter initialization so Bundle.module is already present in Bundle.allBundles under swift test.
+        let resolvedDictionaryURL = bundled?.dictionaryURL ?? Self.resolveBundledDictionaryURLs()?.dictionaryURL
+        if let charIDURL = resolvedDictionaryURL?.appendingPathComponent("louds/charID.chid", isDirectory: false),
+           let charIDString = try? String(contentsOf: charIDURL, encoding: .utf8)
+        {
+            self.charIDMap = Dictionary(uniqueKeysWithValues: charIDString.enumerated().map { ($0.element, UInt8($0.offset)) })
+        } else {
+            self.charIDMap = nil
+        }
         if let modelURL, Self.isValidGGUFFile(at: modelURL) {
             self.modelURL = modelURL
         } else {
@@ -70,10 +88,21 @@ public final class KanaKanjiConversionProvider: ConversionProviding {
         self.learningDirectoryURL = learningDirectoryURL
         if let learningDirectoryURL {
             try? FileManager.default.createDirectory(at: learningDirectoryURL, withIntermediateDirectories: true)
-            self.sharedContainerURL = learningDirectoryURL
+            self.learningFallbackContainerURL = learningDirectoryURL
         } else {
-            self.sharedContainerURL = FileManager.default.temporaryDirectory
+            self.learningFallbackContainerURL = FileManager.default.temporaryDirectory
         }
+        self.userDictionaryCacheRootURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ImoUserDict-\(ProcessInfo.processInfo.processIdentifier)-\(UUID().uuidString)", isDirectory: true)
+        self.userDictionaryStore = userDictionaryURL.map { UserDictionaryStore(fileURL: $0) }
+        self.activeUserDictionaryContainerURL = self.learningFallbackContainerURL
+        if self.userDictionaryStore != nil {
+            self.reloadUserDictionaryIfNeeded()
+        }
+    }
+
+    deinit {
+        try? FileManager.default.removeItem(at: userDictionaryCacheRootURL)
     }
 
     private static func resolveBundledDictionaryURLs() -> (dictionaryURL: URL, emojiURL: URL?)? {
@@ -82,12 +111,28 @@ public final class KanaKanjiConversionProvider: ConversionProviding {
             resourceDirs.append(resourceURL)
         }
         if let execDir = Bundle.main.executableURL?.deletingLastPathComponent() {
+            resourceDirs.append(execDir)
+            resourceDirs.append(execDir.appendingPathComponent("../../..", isDirectory: true).standardizedFileURL)
             resourceDirs.append(execDir.appendingPathComponent("../Imo.app/Contents/Resources", isDirectory: true).standardizedFileURL)
             resourceDirs.append(execDir.appendingPathComponent("../Applications/Imo.app/Contents/Resources", isDirectory: true).standardizedFileURL)
             resourceDirs.append(execDir.appendingPathComponent("../share/imo/bundle/Contents/Resources", isDirectory: true).standardizedFileURL)
         }
+        for bundle in Bundle.allBundles {
+            resourceDirs.append(bundle.bundleURL)
+            if let resourceURL = bundle.resourceURL {
+                resourceDirs.append(resourceURL)
+            }
+            resourceDirs.append(bundle.bundleURL.deletingLastPathComponent())
+            if let execDir = bundle.executableURL?.deletingLastPathComponent() {
+                resourceDirs.append(execDir)
+                resourceDirs.append(execDir.appendingPathComponent("../../..", isDirectory: true).standardizedFileURL)
+            }
+        }
+        var seenDirs = Set<String>()
         var candidateRoots: [URL] = []
         for resourceURL in resourceDirs {
+            guard seenDirs.insert(resourceURL.path).inserted else { continue }
+            candidateRoots.append(resourceURL)
             let bundleURL = resourceURL.appendingPathComponent(defaultDictionaryBundleName, isDirectory: true)
             candidateRoots.append(bundleURL)
             candidateRoots.append(bundleURL.appendingPathComponent("Contents/Resources", isDirectory: true))
@@ -171,6 +216,83 @@ public final class KanaKanjiConversionProvider: ConversionProviding {
         stopComposition()
     }
 
+    public func reloadUserDictionaryIfNeeded() {
+        guard let store = userDictionaryStore else {
+            return
+        }
+        let currentFingerprint = store.fingerprint()
+        if currentFingerprint == lastUserDictionaryFingerprint {
+            return
+        }
+
+        let snapshot = store.load()
+        var rubyToWords: [String: [String]] = [:]
+        var rubyToSeenWords: [String: Set<String>] = [:]
+        var elements: [DicdataElement] = []
+        elements.reserveCapacity(snapshot.entries.count)
+
+        for entry in snapshot.entries {
+            let ruby = entry.katakanaRuby
+            if rubyToSeenWords[ruby, default: []].insert(entry.word).inserted {
+                rubyToWords[ruby, default: []].append(entry.word)
+            }
+            let score: PValue = -10
+            elements.append(
+                DicdataElement(
+                    word: entry.word,
+                    ruby: ruby,
+                    cid: entry.partOfSpeech.cid,
+                    mid: entry.partOfSpeech.mid,
+                    value: score,
+                    metadata: .isFromUserDictionary
+                )
+            )
+        }
+
+        var loudsEntries: [DicdataElement] = []
+        var dynamicEntries: [DicdataElement] = []
+        if let charIDMap {
+            for element in elements {
+                if !element.ruby.isEmpty && element.ruby.allSatisfy({ charIDMap[$0] != nil }) {
+                    loudsEntries.append(element)
+                } else {
+                    dynamicEntries.append(element)
+                }
+            }
+        } else {
+            dynamicEntries = elements
+        }
+
+        let previousDir = activeUserDictionaryContainerURL
+        let nextRevision = userDictionaryRevision &+ 1
+        let newRevDir = userDictionaryCacheRootURL.appendingPathComponent("rev-\(nextRevision)", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: newRevDir, withIntermediateDirectories: true)
+            if !loudsEntries.isEmpty, let charIDMap {
+                try DictionaryBuilder.exportDictionary(
+                    entries: loudsEntries,
+                    to: newRevDir,
+                    baseName: "user",
+                    shardByFirstCharacter: false,
+                    char2UInt8: charIDMap
+                )
+            }
+            activeUserDictionaryContainerURL = newRevDir
+            userDictionaryRevision = nextRevision
+            if previousDir != learningFallbackContainerURL, previousDir != newRevDir {
+                try? FileManager.default.removeItem(at: previousDir)
+            }
+        } catch {
+            // Fall back to dynamicUserDictionary if LOUDS export fails so exact matches remain usable.
+            dynamicEntries = elements
+            try? FileManager.default.removeItem(at: newRevDir)
+        }
+
+        converter.importDynamicUserDictionary(dynamicEntries)
+        exactUserWordsByRuby = rubyToWords
+        lastUserDictionaryFingerprint = currentFingerprint
+    }
+
     public func convert(romaji: String, leftContext: String = "") -> ConversionResultSet {
         let start = CFAbsoluteTimeGetCurrent()
         guard !romaji.isEmpty else {
@@ -184,40 +306,18 @@ public final class KanaKanjiConversionProvider: ConversionProviding {
             )
         }
 
+        reloadUserDictionaryIfNeeded()
         converter.stopComposition()
 
-        var composingText = ComposingText()
-        var elements: [ComposingText.InputElement] = []
-        elements.reserveCapacity(romaji.count + 1)
-        for ch in romaji {
-            switch ch {
-            case "-":
-                elements.append(.init(piece: .character("ー"), inputStyle: .direct))
-            case ",":
-                elements.append(.init(piece: .character("、"), inputStyle: .direct))
-            case ".":
-                elements.append(.init(piece: .character("。"), inputStyle: .direct))
-            case "?":
-                elements.append(.init(piece: .character("？"), inputStyle: .direct))
-            case "!":
-                elements.append(.init(piece: .character("！"), inputStyle: .direct))
-            case "'":
-                elements.append(.init(piece: .compositionSeparator, inputStyle: .roman2kana))
-            default:
-                elements.append(.init(piece: .character(ch), inputStyle: .roman2kana))
-            }
-        }
-        // Appending compositionSeparator flushes trailing single "n" via roman2kana's built-in rule without doubling "nn".
-        elements.append(.init(piece: .compositionSeparator, inputStyle: .roman2kana))
-        composingText.insertAtCursorPosition(elements)
-
+        let composingText = Self.makeComposingText(fromRomaji: romaji)
         let hiragana = composingText.convertTarget
         let katakana = Self.hiraganaToKatakana(hiragana)
+        let exactUserWords = exactUserWordsByRuby[katakana] ?? []
 
         let hasAlphanumeric = romaji.unicodeScalars.contains { scalar in
             (0x61...0x7A).contains(scalar.value) || (0x30...0x39).contains(scalar.value)
         }
-        if !hasAlphanumeric {
+        if !hasAlphanumeric && exactUserWords.isEmpty {
             // Skip Zenzai inference on pure punctuation so output stays deterministic and low-latency.
             let candidates = Self.punctuationOnlyCandidates(for: romaji, mappedJapanese: hiragana)
             lastCandidateObjects = Array(repeating: nil, count: candidates.count)
@@ -232,7 +332,7 @@ public final class KanaKanjiConversionProvider: ConversionProviding {
             )
         }
 
-        let memoryDir = learningDirectoryURL ?? sharedContainerURL
+        let memoryDir = learningDirectoryURL ?? learningFallbackContainerURL
         let zenzaiMode: ConvertRequestOptions.ZenzaiMode
         if let modelURL {
             let trimmedContext = String(leftContext.suffix(40))
@@ -262,7 +362,7 @@ public final class KanaKanjiConversionProvider: ConversionProviding {
             halfWidthKanaCandidate: false,
             learningType: learningDirectoryURL != nil ? .inputAndOutput : .nothing,
             memoryDirectoryURL: memoryDir,
-            sharedContainerURL: sharedContainerURL,
+            sharedContainerURL: activeUserDictionaryContainerURL,
             textReplacer: textReplacer,
             specialCandidateProviders: KanaKanjiConverter.defaultSpecialCandidateProviders,
             zenzaiMode: zenzaiMode,
@@ -286,6 +386,57 @@ public final class KanaKanjiConversionProvider: ConversionProviding {
         let fullMatchCandidates = result.mainResults.filter { candidate in
             let rubyLength = candidate.data.reduce(0) { $0 + $1.ruby.count }
             return rubyLength == targetRubyCount || candidate.rubyCount == targetRubyCount
+        }
+
+        func usesUserDictionary(_ candidate: Candidate) -> Bool {
+            candidate.data.contains { $0.metadata.contains(.isFromUserDictionary) }
+        }
+
+        var userDictFullMatches = fullMatchCandidates.filter(usesUserDictionary)
+        if modelURL != nil,
+           exactUserWords.isEmpty,
+           userDictFullMatches.isEmpty,
+           exactUserWordsByRuby.keys.contains(where: { !$0.isEmpty && katakana.contains($0) })
+        {
+            // Zenzai v3 receives a v2-style "辞書:" tag and can evict multi-clause user-dictionary candidates;
+            // only restore them when the dictionary-only Viterbi #1 itself picks a user-dictionary entry.
+            let fallbackOptions = ConvertRequestOptions(
+                N_best: 10,
+                needTypoCorrection: false,
+                requireJapanesePrediction: false,
+                requireEnglishPrediction: false,
+                keyboardLanguage: .ja_JP,
+                englishCandidateInRoman2KanaInput: false,
+                fullWidthRomanCandidate: false,
+                halfWidthKanaCandidate: false,
+                learningType: .nothing,
+                memoryDirectoryURL: memoryDir,
+                sharedContainerURL: activeUserDictionaryContainerURL,
+                textReplacer: textReplacer,
+                specialCandidateProviders: KanaKanjiConverter.defaultSpecialCandidateProviders,
+                zenzaiMode: .off,
+                preloadDictionary: true,
+                metadata: .init(versionString: "Imo Version 0.1.3")
+            )
+            converter.stopComposition()
+            let fallbackResult = converter.requestCandidates(Self.makeComposingText(fromRomaji: romaji), options: fallbackOptions)
+            let fallbackFullMatches = fallbackResult.mainResults.filter { candidate in
+                let rubyLength = candidate.data.reduce(0) { $0 + $1.ruby.count }
+                return rubyLength == targetRubyCount || candidate.rubyCount == targetRubyCount
+            }
+            if let top = fallbackFullMatches.first, usesUserDictionary(top) {
+                userDictFullMatches = fallbackFullMatches.filter(usesUserDictionary)
+            }
+        }
+
+        for word in exactUserWords {
+            let matched = fullMatchCandidates.first(where: { $0.text == word })
+                ?? result.mainResults.first(where: { $0.text == word })
+            appendCandidate(word, object: matched)
+        }
+
+        for candidate in userDictFullMatches {
+            appendCandidate(candidate.text, object: candidate)
         }
 
         if !fullMatchCandidates.isEmpty {
@@ -333,8 +484,60 @@ public final class KanaKanjiConversionProvider: ConversionProviding {
         converter.stopComposition()
     }
 
+    public static func romajiToHiragana(_ romaji: String) -> String {
+        guard !romaji.isEmpty else { return "" }
+        return makeComposingText(fromRomaji: romaji).convertTarget
+    }
+
     public static func hiraganaToKatakana(_ text: String) -> String {
-        text.applyingTransform(.hiraganaToKatakana, reverse: false) ?? text
+        shiftKanaScalars(text, in: 0x3041...0x3096, delta: 0x60)
+    }
+
+    public static func katakanaToHiragana(_ text: String) -> String {
+        shiftKanaScalars(text, in: 0x30A1...0x30F6, delta: -0x60)
+    }
+
+    private static func shiftKanaScalars(_ text: String, in range: ClosedRange<UInt32>, delta: Int32) -> String {
+        var scalars = String.UnicodeScalarView()
+        scalars.reserveCapacity(text.unicodeScalars.count)
+        for scalar in text.unicodeScalars {
+            if range.contains(scalar.value),
+               let shifted = UnicodeScalar(UInt32(Int32(scalar.value) + delta))
+            {
+                scalars.append(shifted)
+            } else {
+                scalars.append(scalar)
+            }
+        }
+        return String(scalars)
+    }
+
+    private static func makeComposingText(fromRomaji romaji: String) -> ComposingText {
+        var composingText = ComposingText()
+        var elements: [ComposingText.InputElement] = []
+        elements.reserveCapacity(romaji.count + 1)
+        for ch in romaji {
+            switch ch {
+            case "-":
+                elements.append(.init(piece: .character("ー"), inputStyle: .direct))
+            case ",":
+                elements.append(.init(piece: .character("、"), inputStyle: .direct))
+            case ".":
+                elements.append(.init(piece: .character("。"), inputStyle: .direct))
+            case "?":
+                elements.append(.init(piece: .character("？"), inputStyle: .direct))
+            case "!":
+                elements.append(.init(piece: .character("！"), inputStyle: .direct))
+            case "'":
+                elements.append(.init(piece: .compositionSeparator, inputStyle: .roman2kana))
+            default:
+                elements.append(.init(piece: .character(ch), inputStyle: .roman2kana))
+            }
+        }
+        // Appending compositionSeparator flushes trailing single "n" via roman2kana's built-in rule without doubling "nn".
+        elements.append(.init(piece: .compositionSeparator, inputStyle: .roman2kana))
+        composingText.insertAtCursorPosition(elements)
+        return composingText
     }
 
     private static func punctuationOnlyCandidates(for romaji: String, mappedJapanese: String) -> [String] {
