@@ -55,12 +55,12 @@ if let flagIndex = CommandLine.arguments.firstIndex(of: "--render-registration-p
         _ = NSApplication.shared
         let panel = CandidatePanel()
         let state = RegistrationDisplayState(
-            targetReading: "おみひろふみ",
-            committedWord: "大見",
+            targetReading: "あとおきへんかん",
+            committedWord: "後置",
             subConversion: CandidateDisplayState(
-                candidates: ["博史", "博文", "裕史"],
+                candidates: ["変換", "返還", "変革"],
                 selectedIndex: 0,
-                originalRomaji: "hirofumi"
+                originalRomaji: "henkan"
             ),
             errorMessage: nil
         )

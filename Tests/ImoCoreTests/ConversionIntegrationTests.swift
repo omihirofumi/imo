@@ -95,13 +95,13 @@ struct ConversionIntegrationTests {
 
         let store = UserDictionaryStore(fileURL: tempURL)
         try store.add(try UserDictionaryEntry(reading: "いも", word: "Imo", partOfSpeech: .properNoun))
-        try store.add(try UserDictionaryEntry(reading: "おみひろふみ", word: "大見博史", partOfSpeech: .personName))
+        try store.add(try UserDictionaryEntry(reading: "ぷるりくえすと", word: "PullRequest", partOfSpeech: .properNoun))
         try store.add(try UserDictionaryEntry(reading: "k8s", word: "Kubernetes", partOfSpeech: .properNoun))
 
         let provider = KanaKanjiConversionProvider(learningDirectoryURL: nil, userDictionaryURL: tempURL)
         #expect(provider.convert(romaji: "imo").candidates.first == "Imo")
         #expect(provider.convert(romaji: "imouto").candidates.first == "妹")
-        #expect(provider.convert(romaji: "omihirofumidesu").candidates.first == "大見博史です")
+        #expect(provider.convert(romaji: "pururikuesutodesu").candidates.first == "PullRequestです")
         #expect(provider.convert(romaji: "k8s").candidates.first == "Kubernetes")
 
         try store.add(try UserDictionaryEntry(reading: "ぷるりく", word: "Pull Request"))

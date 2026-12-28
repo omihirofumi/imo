@@ -621,10 +621,10 @@ struct InputSessionEngineTests {
     @Test("Cycling past the last candidate enters SKK registration with recursive conversion and commits")
     func skkEndOfCandidatesRegistrationWithRecursiveConversion() {
         let stub = StubConversionProvider()
-        stub.stubbedResults["omihirofumi"] = ["候補1", "候補2"]
-        stub.stubbedHiragana["omihirofumi"] = "おみひろふみ"
-        stub.stubbedResults["oomi"] = ["大見", "近江"]
-        stub.stubbedResults["hirofumi"] = ["博文", "博史", "裕史"]
+        stub.stubbedResults["atohenkan"] = ["候補1", "候補2"]
+        stub.stubbedHiragana["atohenkan"] = "あとへんかん"
+        stub.stubbedResults["ato"] = ["後", "跡"]
+        stub.stubbedResults["henkan"] = ["返還", "変換", "変革"]
 
         var registered: [(String, String)] = []
         let engine = InputSessionEngine(
@@ -644,7 +644,7 @@ struct InputSessionEngineTests {
             }
         )
 
-        for ch in "omihirofumi" {
+        for ch in "atohenkan" {
             _ = engine.handle(.character(ch, modifiers: []))
         }
         _ = engine.handle(.controlJ)
@@ -652,45 +652,45 @@ struct InputSessionEngineTests {
         let enterReg = engine.handle(.space(shift: false))
         #expect(enterReg.handled)
         #expect(enterReg.effects == [
-            .setMarkedText(text: "▼おみひろふみ【】", replacementRange: nil),
+            .setMarkedText(text: "▼あとへんかん【】", replacementRange: nil),
             .showRegistration(RegistrationDisplayState(
-                targetReading: "おみひろふみ",
+                targetReading: "あとへんかん",
                 committedWord: "",
                 subConversion: nil,
                 errorMessage: nil
             )),
         ])
 
-        for ch in "oomi" {
+        for ch in "ato" {
             _ = engine.handle(.character(ch, modifiers: []))
         }
         let sub1 = engine.handle(.controlJ)
-        #expect(sub1.effects.contains(.setMarkedText(text: "▼おみひろふみ【大見】", replacementRange: nil)))
+        #expect(sub1.effects.contains(.setMarkedText(text: "▼あとへんかん【後】", replacementRange: nil)))
         let sub1Commit = engine.handle(.returnKey)
-        #expect(sub1Commit.effects.contains(.setMarkedText(text: "▼おみひろふみ【大見】", replacementRange: nil)))
+        #expect(sub1Commit.effects.contains(.setMarkedText(text: "▼あとへんかん【後】", replacementRange: nil)))
         #expect(registered.isEmpty)
 
-        for ch in "hirofumi" {
+        for ch in "henkan" {
             _ = engine.handle(.character(ch, modifiers: []))
         }
         let sub2 = engine.handle(.controlJ)
-        #expect(sub2.effects.contains(.setMarkedText(text: "▼おみひろふみ【大見博文】", replacementRange: nil)))
+        #expect(sub2.effects.contains(.setMarkedText(text: "▼あとへんかん【後返還】", replacementRange: nil)))
         let sub2Pick = engine.handle(.character("2", modifiers: []))
-        #expect(sub2Pick.effects.contains(.setMarkedText(text: "▼おみひろふみ【大見博史】", replacementRange: nil)))
+        #expect(sub2Pick.effects.contains(.setMarkedText(text: "▼あとへんかん【後変換】", replacementRange: nil)))
         #expect(registered.isEmpty)
 
         let finish = engine.handle(.returnKey)
         #expect(finish.handled)
         #expect(finish.effects == [
-            .insertText("大見博史"),
+            .insertText("後変換"),
             .stopConversion,
             .hideCandidates,
         ])
         #expect(registered.count == 1)
-        #expect(registered[0].0 == "おみひろふみ")
-        #expect(registered[0].1 == "大見博史")
+        #expect(registered[0].0 == "あとへんかん")
+        #expect(registered[0].1 == "後変換")
         #expect(engine.state == .passthrough)
-        #expect(engine.lastCommittedContext == "大見博史")
+        #expect(engine.lastCommittedContext == "後変換")
     }
 
     @Test("Ctrl+R enters SKK registration supporting uppercase, spaces, paste, Esc return, and error display")

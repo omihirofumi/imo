@@ -79,8 +79,8 @@ make doctor
 ```tsv
 # よみ<TAB>単語[<TAB>品詞]
 いも	Imo
-おおみ	大見	姓
-おみひろふみ	大見博史	人名
+ぷるりく	Pull Request
+あとおき	後置	一般名詞
 ghq	~/ghq	記号
 ```
 
@@ -90,16 +90,16 @@ ghq	~/ghq	記号
 
 ```sh
 ImoCtl dict path
-ImoCtl dict add omihirofumi 大見博史 --pos 人名
+ImoCtl dict add pururiku "Pull Request"
 ImoCtl dict list
-ImoCtl dict remove omihirofumi 大見博史
+ImoCtl dict remove pururiku "Pull Request"
 ```
 
 `--file <path>` を付けると任意の辞書ファイルを対象にできます。
 
 ### GUI での操作
 
-入力メニューの `Imo` から「ユーザ辞書...」を選ぶと、一覧確認・追加・削除・再読み込みができるウィンドウが開きます。よみ欄にはローマ字（例: `oomi`）またはかなを入力できます。
+入力メニューの `Imo` から「ユーザ辞書...」を選ぶと、一覧確認・追加・削除・再読み込みができるウィンドウが開きます。よみ欄にはローマ字（例: `pururiku`）またはかなを入力できます。
 
 ## アーキテクチャ
 

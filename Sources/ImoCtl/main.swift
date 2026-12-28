@@ -721,9 +721,9 @@ private func verifyUserDictionaryE2E() throws {
     }
 
     let store = UserDictionaryStore(fileURL: tempURL)
-    try store.add(try UserDictionaryEntry(reading: "おみひろふみ", word: "大見博史", partOfSpeech: .personName))
+    try store.add(try UserDictionaryEntry(reading: "ぷるりくえすと", word: "PullRequest", partOfSpeech: .properNoun))
     try store.add(try UserDictionaryEntry(reading: "いも", word: "Imo", partOfSpeech: .properNoun))
-    try store.add(try UserDictionaryEntry(reading: "ghq", word: "/Users/hirofumiomi/ghq", partOfSpeech: .symbol))
+    try store.add(try UserDictionaryEntry(reading: "ghq", word: "~/ghq", partOfSpeech: .symbol))
 
     let provider = KanaKanjiConversionProvider(learningDirectoryURL: nil, userDictionaryURL: tempURL)
     let engine = InputSessionEngine(
@@ -762,11 +762,11 @@ private func verifyUserDictionaryE2E() throws {
     guard let imoResult = convertViaEngine("imo"), imoResult == "Imo" else {
         throw CLIError.message("User dictionary E2E failed for 'imo': expected 'Imo'")
     }
-    guard let ghqResult = convertViaEngine("ghq"), ghqResult == "/Users/hirofumiomi/ghq" else {
-        throw CLIError.message("User dictionary E2E failed for 'ghq': expected '/Users/hirofumiomi/ghq'")
+    guard let ghqResult = convertViaEngine("ghq"), ghqResult == "~/ghq" else {
+        throw CLIError.message("User dictionary E2E failed for 'ghq': expected '~/ghq'")
     }
-    guard let nameResult = convertViaEngine("omihirofumidesu"), nameResult == "大見博史です" else {
-        throw CLIError.message("User dictionary E2E failed for 'omihirofumidesu': expected '大見博史です'")
+    guard let nameResult = convertViaEngine("pururikuesutodesu"), nameResult == "PullRequestです" else {
+        throw CLIError.message("User dictionary E2E failed for 'pururikuesutodesu': expected 'PullRequestです'")
     }
 
     try store.add(try UserDictionaryEntry(reading: "ぷるりく", word: "Pull Request"))

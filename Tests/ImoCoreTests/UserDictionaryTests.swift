@@ -49,15 +49,15 @@ struct UserDictionaryTests {
 
     @Test("Normalizes readings consistently across hiragana, katakana, romaji, and abbreviations")
     func normalizesReadings() throws {
-        #expect(try UserDictionaryStore.normalizeReading("おみ") == "おみ")
-        #expect(try UserDictionaryStore.normalizeReading("オミ") == "おみ")
+        #expect(try UserDictionaryStore.normalizeReading("たんご") == "たんご")
+        #expect(try UserDictionaryStore.normalizeReading("タンゴ") == "たんご")
         #expect(try UserDictionaryStore.normalizeReading("モードレス") == "もーどれす")
         #expect(try UserDictionaryStore.normalizeReading("mo-doresu") == "もーどれす")
-        #expect(try UserDictionaryStore.normalizeReading("oomi") == "おおみ")
+        #expect(try UserDictionaryStore.normalizeReading("tango") == "たんご")
         #expect(try UserDictionaryStore.normalizeReading("shin'ya") == "しんや")
         #expect(try UserDictionaryStore.normalizeReading("ghq") == "ghq")
         #expect(try UserDictionaryStore.normalizeReading("k8s") == "k8s")
-        #expect(try UserDictionaryStore.normalizeReading("  おおみ  ") == "おおみ")
+        #expect(try UserDictionaryStore.normalizeReading("  たんご  ") == "たんご")
 
         #expect(throws: UserDictionaryError.emptyReading) {
             _ = try UserDictionaryStore.normalizeReading("   ")
@@ -68,8 +68,8 @@ struct UserDictionaryTests {
         #expect(throws: UserDictionaryError.invalidReading("a\nb")) {
             _ = try UserDictionaryStore.normalizeReading("a\nb")
         }
-        #expect(throws: UserDictionaryError.invalidReading("おお み")) {
-            _ = try UserDictionaryStore.normalizeReading("おお み")
+        #expect(throws: UserDictionaryError.invalidReading("たん ご")) {
+            _ = try UserDictionaryStore.normalizeReading("たん ご")
         }
 
         #expect(throws: UserDictionaryError.emptyWord) {
@@ -93,10 +93,10 @@ struct UserDictionaryTests {
         # Format: reading<TAB>word[<TAB>pos]
 
         いも\tImo
-        おおみ\t大見\tsurname
+        たんご\t単語\tnoun
         bad_line_without_tab
         badpos\t語\tunknown_pos
-        おみひろふみ\t大見博史\t人名
+        あとおき\t後置\t一般名詞
         """
         try raw.write(to: fileURL, atomically: true, encoding: .utf8)
 
@@ -104,8 +104,8 @@ struct UserDictionaryTests {
         let snapshot = store.load()
         #expect(snapshot.entries == [
             try UserDictionaryEntry(reading: "いも", word: "Imo", partOfSpeech: .properNoun),
-            try UserDictionaryEntry(reading: "おおみ", word: "大見", partOfSpeech: .familyName),
-            try UserDictionaryEntry(reading: "おみひろふみ", word: "大見博史", partOfSpeech: .personName),
+            try UserDictionaryEntry(reading: "たんご", word: "単語", partOfSpeech: .commonNoun),
+            try UserDictionaryEntry(reading: "あとおき", word: "後置", partOfSpeech: .commonNoun),
         ])
         #expect(snapshot.warnings.count == 2)
         #expect(snapshot.warnings[0].lineNumber == 6)
@@ -117,8 +117,8 @@ struct UserDictionaryTests {
         # Imo user dictionary
         # Format: reading<TAB>word[<TAB>pos]
         いも\tImo
-        おおみ\t大見\t姓
-        おみひろふみ\t大見博史\t人名
+        たんご\t単語\t一般名詞
+        あとおき\t後置\t一般名詞
 
         """)
     }
@@ -129,27 +129,27 @@ struct UserDictionaryTests {
         defer { try? FileManager.default.removeItem(at: dir) }
 
         let store = UserDictionaryStore(fileURL: dir.appendingPathComponent("dictionary.tsv"))
-        let first = try UserDictionaryEntry(reading: "おおみ", word: "大見", partOfSpeech: .properNoun)
+        let first = try UserDictionaryEntry(reading: "たんご", word: "単語", partOfSpeech: .properNoun)
         #expect(try store.add(first) == true)
         #expect(try store.add(first) == false)
 
-        let updatedPOS = try UserDictionaryEntry(reading: "おおみ", word: "大見", partOfSpeech: .familyName)
+        let updatedPOS = try UserDictionaryEntry(reading: "たんご", word: "単語", partOfSpeech: .commonNoun)
         #expect(try store.add(updatedPOS) == true)
         #expect(store.load().entries == [updatedPOS])
 
-        let second = try UserDictionaryEntry(reading: "oomi", word: "Omi", partOfSpeech: .properNoun)
+        let second = try UserDictionaryEntry(reading: "tango", word: "Tango", partOfSpeech: .properNoun)
         #expect(try store.add(second) == true)
         #expect(store.load().entries.count == 2)
 
-        let removedSpecific = try store.remove(reading: "おおみ", word: "Omi")
+        let removedSpecific = try store.remove(reading: "たんご", word: "Tango")
         #expect(removedSpecific == [second])
         #expect(store.load().entries == [updatedPOS])
 
-        #expect(throws: UserDictionaryError.entryNotFound(reading: "おおみ", word: "missing")) {
-            _ = try store.remove(reading: "おおみ", word: "missing")
+        #expect(throws: UserDictionaryError.entryNotFound(reading: "たんご", word: "missing")) {
+            _ = try store.remove(reading: "たんご", word: "missing")
         }
 
-        let removedByReading = try store.remove(reading: "oomi")
+        let removedByReading = try store.remove(reading: "tango")
         #expect(removedByReading == [updatedPOS])
         #expect(store.load().entries.isEmpty)
     }

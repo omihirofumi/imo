@@ -86,7 +86,7 @@ public final class UserDictionaryWindowController: NSObject, NSWindowDelegate, N
         readingLabel.translatesAutoresizingMaskIntoConstraints = false
 
         let readingField = NSTextField()
-        readingField.placeholderString = "おおみ / oomi"
+        readingField.placeholderString = "いも / imo"
         readingField.font = NSFont.systemFont(ofSize: 13)
         readingField.translatesAutoresizingMaskIntoConstraints = false
 
@@ -95,7 +95,7 @@ public final class UserDictionaryWindowController: NSObject, NSWindowDelegate, N
         wordLabel.translatesAutoresizingMaskIntoConstraints = false
 
         let wordField = NSTextField()
-        wordField.placeholderString = "大見"
+        wordField.placeholderString = "Imo"
         wordField.font = NSFont.systemFont(ofSize: 13)
         wordField.translatesAutoresizingMaskIntoConstraints = false
 
