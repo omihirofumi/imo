@@ -144,6 +144,7 @@ private final class ImoControllerState {
     private var engine: InputSessionEngine!
     private var activeClient: (any IMKTextInput)?
     private var deleteTimeoutWorkItem: DispatchWorkItem?
+    private var anchorRefreshWorkItems: [DispatchWorkItem] = []
     private let candidatePanel: CandidatePanel
 
     init(
@@ -180,6 +181,7 @@ private final class ImoControllerState {
     func deactivate(client: (any IMKTextInput)?) {
         let resolvedClient = client ?? activeClient
         cancelDeleteTimeout()
+        cancelAnchorRefreshes()
         let output = engine.handle(.deactivate)
         applyEffects(output.effects, client: resolvedClient)
         activeClient = nil
@@ -188,6 +190,7 @@ private final class ImoControllerState {
     func commitComposition(client: (any IMKTextInput)?) {
         let resolvedClient = client ?? activeClient
         cancelDeleteTimeout()
+        cancelAnchorRefreshes()
         let output = engine.handle(.commitComposition)
         applyEffects(output.effects, client: resolvedClient)
     }
@@ -195,11 +198,13 @@ private final class ImoControllerState {
     func cancelComposition(client: (any IMKTextInput)?) {
         let resolvedClient = client ?? activeClient
         cancelDeleteTimeout()
+        cancelAnchorRefreshes()
         let output = engine.handle(.cancelComposition)
         applyEffects(output.effects, client: resolvedClient)
     }
 
     func hidePalettes() {
+        cancelAnchorRefreshes()
         candidatePanel.hide()
     }
 
@@ -288,33 +293,17 @@ private final class ImoControllerState {
 
             case .showCandidates(let displayState):
                 guard let client else { continue }
-                let marked = client.markedRange()
-                let selected = client.selectedRange()
-                let location: Int
-                if marked.location != NSNotFound {
-                    location = marked.location
-                } else if selected.location != NSNotFound {
-                    location = selected.location
-                } else {
-                    location = 0
-                }
-                var actualRange = NSRange(location: NSNotFound, length: 0)
-                // Query length-0 firstRect first so Ghostty does not take its range-length > 0 QuickLook selection path.
-                var lineRect = client.firstRect(
-                    forCharacterRange: NSRange(location: location, length: 0),
-                    actualRange: &actualRange
-                )
-                if lineRect == .zero {
-                    _ = client.attributes(forCharacterIndex: 0, lineHeightRectangle: &lineRect)
-                }
+                let lineRect = resolveCandidateAnchorRect(for: client)
                 candidatePanel.update(
                     candidates: displayState.candidates,
                     selectedIndex: displayState.selectedIndex,
                     anchorRect: lineRect,
                     clientWindowLevel: client.windowLevel()
                 )
+                scheduleAnchorRefreshes(for: client)
 
             case .hideCandidates:
+                cancelAnchorRefreshes()
                 candidatePanel.hide()
 
             case .postTerminalDeletes(let count, _):
@@ -362,6 +351,100 @@ private final class ImoControllerState {
     private func cancelDeleteTimeout() {
         deleteTimeoutWorkItem?.cancel()
         deleteTimeoutWorkItem = nil
+    }
+
+    private func scheduleAnchorRefreshes(for client: any IMKTextInput) {
+        cancelAnchorRefreshes()
+        // TUI apps may redraw status bars during the backspace burst and settle the hardware cursor shortly after.
+        let delaysMs = [25, 90]
+        anchorRefreshWorkItems = delaysMs.map { delayMs in
+            let item = DispatchWorkItem { [weak self] in
+                guard let self,
+                      case .composing = self.engine.state,
+                      self.candidatePanel.isVisible
+                else {
+                    return
+                }
+                let refreshed = self.resolveCandidateAnchorRect(for: client)
+                if Self.hasResolvedScreenOrigin(refreshed) {
+                    self.candidatePanel.updateAnchor(
+                        anchorRect: refreshed,
+                        clientWindowLevel: client.windowLevel()
+                    )
+                }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(delayMs), execute: item)
+            return item
+        }
+    }
+
+    private func cancelAnchorRefreshes() {
+        for item in anchorRefreshWorkItems {
+            item.cancel()
+        }
+        anchorRefreshWorkItems.removeAll(keepingCapacity: true)
+    }
+
+    private static func hasResolvedScreenOrigin(_ rect: NSRect) -> Bool {
+        guard !rect.isNull, !rect.isInfinite,
+              rect.origin.x.isFinite, rect.origin.y.isFinite,
+              rect.size.width.isFinite, rect.size.height.isFinite
+        else {
+            return false
+        }
+        let standardized = rect.standardized
+        guard standardized != .zero, standardized.origin != .zero else {
+            return false
+        }
+        if NSScreen.screens.isEmpty {
+            return true
+        }
+        let probeRect = NSRect(
+            x: standardized.minX,
+            y: standardized.minY,
+            width: max(standardized.width, 1),
+            height: max(standardized.height, 1)
+        )
+        return NSScreen.screens.contains { $0.frame.insetBy(dx: -2, dy: -2).intersects(probeRect) }
+    }
+
+    private func resolveCandidateAnchorRect(for client: any IMKTextInput) -> NSRect {
+        let marked = client.markedRange()
+        let selected = client.selectedRange()
+        let location: Int
+        if marked.location != NSNotFound {
+            location = marked.location
+        } else if selected.location != NSNotFound {
+            location = selected.location
+        } else {
+            location = 0
+        }
+
+        var attrRect = NSRect.zero
+        _ = client.attributes(forCharacterIndex: 0, lineHeightRectangle: &attrRect)
+
+        var actualRange = NSRange(location: NSNotFound, length: 0)
+        let firstRect0 = client.firstRect(
+            forCharacterRange: NSRange(location: location, length: 0),
+            actualRange: &actualRange
+        )
+
+        let fallbackLength = max(marked.location != NSNotFound ? marked.length : 1, 1)
+        actualRange = NSRange(location: NSNotFound, length: 0)
+        let firstRect1 = client.firstRect(
+            forCharacterRange: NSRange(location: location, length: fallbackLength),
+            actualRange: &actualRange
+        )
+
+        let candidates = [attrRect, firstRect0, firstRect1]
+        let chosen = candidates.first { Self.hasResolvedScreenOrigin($0) && $0.standardized.height > 0 }
+            ?? candidates.first { Self.hasResolvedScreenOrigin($0) }
+            ?? .zero
+
+        Self.logger.info(
+            "Anchor rects attr=\(NSStringFromRect(attrRect), privacy: .public) first0=\(NSStringFromRect(firstRect0), privacy: .public) first1=\(NSStringFromRect(firstRect1), privacy: .public) chosen=\(NSStringFromRect(chosen), privacy: .public)"
+        )
+        return chosen
     }
 }
 

@@ -267,7 +267,7 @@ public final class KanaKanjiConversionProvider: ConversionProviding {
             specialCandidateProviders: KanaKanjiConverter.defaultSpecialCandidateProviders,
             zenzaiMode: zenzaiMode,
             preloadDictionary: true,
-            metadata: .init(versionString: "Imo Version 0.1.2")
+            metadata: .init(versionString: "Imo Version 0.1.3")
         )
 
         let result = converter.requestCandidates(composingText, options: options)

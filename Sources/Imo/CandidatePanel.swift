@@ -1,12 +1,13 @@
 import AppKit
+import ImoCore
 
 @MainActor
 public final class CandidatePanel {
     private let panel: NSPanel
     private let stackView: NSStackView
     private let visualEffectView: NSVisualEffectView
+    private var currentPanelSize = NSSize(width: CandidatePanel.panelWidth, height: 100)
 
-    private static let maxVisibleCount = 9
     private static let panelWidth: CGFloat = 260
     private static let rowHeight: CGFloat = 26
     private static let horizontalPadding: CGFloat = 6
@@ -72,8 +73,8 @@ public final class CandidatePanel {
         }
 
         let clampedIndex = max(0, min(selectedIndex, candidates.count - 1))
-        let pageStart = (clampedIndex / Self.maxVisibleCount) * Self.maxVisibleCount
-        let pageEnd = min(pageStart + Self.maxVisibleCount, candidates.count)
+        let pageStart = (clampedIndex / InputSessionEngine.candidatePageSize) * InputSessionEngine.candidatePageSize
+        let pageEnd = min(pageStart + InputSessionEngine.candidatePageSize, candidates.count)
         let visibleSlice = Array(candidates[pageStart..<pageEnd])
 
         for view in stackView.arrangedSubviews {
@@ -120,15 +121,30 @@ public final class CandidatePanel {
             + 16
             + Self.verticalPadding * 2
 
+        let panelSize = NSSize(width: width, height: height)
+        currentPanelSize = panelSize
         let levelRaw = max(
             Int(clientWindowLevel) + 1,
             Int(CGWindowLevelForKey(.popUpMenuWindow))
         )
         panel.level = NSWindow.Level(rawValue: levelRaw)
 
-        let origin = calculateOrigin(anchorRect: anchorRect, panelSize: NSSize(width: width, height: height))
-        panel.setFrame(NSRect(origin: origin, size: NSSize(width: width, height: height)), display: true)
+        let origin = calculateOrigin(anchorRect: anchorRect, panelSize: panelSize)
+        panel.setFrame(NSRect(origin: origin, size: panelSize), display: true)
         panel.orderFrontRegardless()
+    }
+
+    public func updateAnchor(anchorRect: NSRect, clientWindowLevel: CGWindowLevel) {
+        guard panel.isVisible else { return }
+        let levelRaw = max(
+            Int(clientWindowLevel) + 1,
+            Int(CGWindowLevelForKey(.popUpMenuWindow))
+        )
+        panel.level = NSWindow.Level(rawValue: levelRaw)
+        let origin = calculateOrigin(anchorRect: anchorRect, panelSize: currentPanelSize)
+        if panel.frame.origin != origin {
+            panel.setFrameOrigin(origin)
+        }
     }
 
     public func hide() {
@@ -149,20 +165,21 @@ public final class CandidatePanel {
         let effectiveAnchor: NSRect
         let screen: NSScreen?
 
-        if !isValidAnchor || standardized == .zero {
+        let probeRect = NSRect(
+            x: standardized.minX,
+            y: standardized.minY,
+            width: max(standardized.width, 1),
+            height: max(standardized.height, 1)
+        )
+        let matchingScreen = NSScreen.screens.first { $0.frame.insetBy(dx: -2, dy: -2).intersects(probeRect) }
+        if !isValidAnchor || standardized == .zero || standardized.origin == .zero || (!NSScreen.screens.isEmpty && matchingScreen == nil) {
             let mouse = NSEvent.mouseLocation
             screen = NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) }
                 ?? NSScreen.main
                 ?? NSScreen.screens.first
             effectiveAnchor = NSRect(x: mouse.x, y: mouse.y, width: 1, height: 1)
         } else {
-            let probeRect = NSRect(
-                x: standardized.minX,
-                y: standardized.minY,
-                width: max(standardized.width, 1),
-                height: max(standardized.height, 1)
-            )
-            screen = NSScreen.screens.first { $0.frame.intersects(probeRect) }
+            screen = matchingScreen
                 ?? NSScreen.main
                 ?? NSScreen.screens.first
             effectiveAnchor = standardized
@@ -178,7 +195,9 @@ public final class CandidatePanel {
             x = visibleFrame.minX
         }
 
-        var y = effectiveAnchor.minY - panelSize.height - gap
+        // Some clients report a zero-height rect at the top of the text cell; add one line height so the panel stays below marked text.
+        let belowOffset: CGFloat = effectiveAnchor.height < 1 ? gap + 18 : gap
+        var y = effectiveAnchor.minY - panelSize.height - belowOffset
         if y < visibleFrame.minY {
             y = effectiveAnchor.maxY + gap
         }

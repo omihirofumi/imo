@@ -509,4 +509,86 @@ struct InputSessionEngineTests {
         #expect(convertPeriod.handled)
         #expect(convertPeriod.effects.contains(.setMarkedText(text: "。", replacementRange: TextReplacementRange(location: 5, length: 1))))
     }
+
+    @Test("Number keys 1-9 select visible page candidate while out-of-range digits are ignored and 0 auto-commits")
+    func numberKeysSelectCandidateOnCurrentPage() {
+        let stub = StubConversionProvider()
+        stub.stubbedResults["abc"] = (1...12).map { "c\($0)" }
+        stub.stubbedResults["xyz"] = ["x1", "x2", "x3"]
+
+        let engine = InputSessionEngine(
+            conversionProvider: stub,
+            queryClient: { _ in
+                ClientQueryContext(
+                    bundleIdentifier: "com.superlogical.rex",
+                    selectedRangeLocation: nil,
+                    selectedRangeLength: 0,
+                    precedingText: nil,
+                    leftContext: ""
+                )
+            },
+            isAccessibilityTrusted: { true }
+        )
+
+        func beginComposing(_ text: String) {
+            for ch in text {
+                _ = engine.handle(.character(ch, modifiers: []))
+            }
+            _ = engine.handle(.controlJ)
+            for _ in 0..<(text.count + 1) {
+                _ = engine.handle(.backspace)
+            }
+            _ = engine.handle(.syntheticSentinel(keyUp: false))
+        }
+
+        beginComposing("abc")
+        let selectSecond = engine.handle(.character("2", modifiers: []))
+        #expect(selectSecond.handled)
+        #expect(selectSecond.effects == [
+            .insertText("c2"),
+            .commitLearning(selectedIndex: 1),
+            .stopConversion,
+            .hideCandidates,
+        ])
+        #expect(engine.state == .passthrough)
+        #expect(engine.buffer.isEmpty)
+        #expect(stub.committedIndices.last == 1)
+
+        beginComposing("abc")
+        for _ in 0..<9 {
+            _ = engine.handle(.space(shift: false))
+        }
+        let selectPage2Third = engine.handle(.character("3", modifiers: []))
+        #expect(selectPage2Third.handled)
+        #expect(selectPage2Third.effects == [
+            .insertText("c12"),
+            .commitLearning(selectedIndex: 11),
+            .stopConversion,
+            .hideCandidates,
+        ])
+        #expect(engine.state == .passthrough)
+        #expect(engine.buffer.isEmpty)
+        #expect(stub.committedIndices.last == 11)
+
+        beginComposing("xyz")
+        let outOfRange = engine.handle(.character("5", modifiers: []))
+        #expect(outOfRange.handled)
+        #expect(outOfRange.effects.isEmpty)
+        guard case .composing = engine.state else {
+            Issue.record("Expected composing state to remain active for out-of-range digit")
+            return
+        }
+
+        let zeroAutoCommit = engine.handle(.character("0", modifiers: []))
+        #expect(zeroAutoCommit.handled)
+        #expect(zeroAutoCommit.effects == [
+            .insertText("x1"),
+            .insertText("0"),
+            .commitLearning(selectedIndex: 0),
+            .stopConversion,
+            .hideCandidates,
+        ])
+        #expect(engine.state == .passthrough)
+        #expect(engine.buffer.text == "0")
+    }
 }

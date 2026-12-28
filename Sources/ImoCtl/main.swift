@@ -636,6 +636,20 @@ private func verifyTerminalE2E(mode: SimulatedRexClient.Mode, provider: KanaKanj
     guard client.remoteLine == "git push しておいてx。しておいて。" else {
         throw CLIError.message("\(mode.label) auto-commit '.' conversion failed: got '\(client.remoteLine)'")
     }
+
+    _ = dispatch(.character(".", modifiers: []), fallbackText: ".")
+    _ = dispatch(.controlJ, isControlOnly: true, fallbackText: "\n")
+    for _ in 0..<postedDeleteCount {
+        _ = dispatch(.backspace, isDelete: true)
+    }
+    client.beginEvent()
+    let digitSelectSentinel = engine.handle(.syntheticSentinel(keyUp: false))
+    apply(digitSelectSentinel.effects)
+    client.finishEvent(handled: digitSelectSentinel.handled)
+    _ = dispatch(.character("2", modifiers: []), fallbackText: "2")
+    guard client.remoteLine == "git push しておいてx。しておいて。．" else {
+        throw CLIError.message("\(mode.label) digit '2' selection failed: got '\(client.remoteLine)'")
+    }
 }
 
 @MainActor
@@ -781,7 +795,15 @@ func runE2EVerify() throws {
         throw CLIError.message("Cocoa auto-commit '.' conversion failed: got '\(textView.string)'")
     }
     applyCocoa(cocoaEngine.handle(.returnKey).effects)
-    print("[OK] Cocoa NSTextView E2E: replacementRange, Space/Shift+Space, auto-commit, Esc cancel, standalone '.'")
+
+    typeCocoa(".")
+    applyCocoa(cocoaEngine.handle(.controlJ).effects)
+    let digitSelect = cocoaEngine.handle(.character("2", modifiers: []))
+    applyCocoa(digitSelect.effects)
+    guard digitSelect.handled, textView.string == "git push しておいてa。しておいて。．", cocoaEngine.buffer.isEmpty else {
+        throw CLIError.message("Cocoa digit '2' selection failed: handled=\(digitSelect.handled) text='\(textView.string)' buffer='\(cocoaEngine.buffer.text)'")
+    }
+    print("[OK] Cocoa NSTextView E2E: replacementRange, Space/Shift+Space, 1-9 select, auto-commit, Esc cancel, standalone '.'")
 
     try verifyTerminalE2E(mode: .rexHandleEvent, provider: provider)
     try verifyTerminalE2E(mode: .ghosttyInterpretKeyEvents, provider: provider)
@@ -799,7 +821,7 @@ func runE2EVerify() throws {
         throw CLIError.message("Expected IMKInputController not to implement commitComposition: on superclass")
     }
 
-    print("[OK] Rex/Ghostty PTY E2E: placeholder suppresses Ctrl+J newline, N+1 deletes, queued key replay, Esc restore, untrusted guard, standalone '.'")
+    print("[OK] Rex/Ghostty PTY E2E: placeholder suppresses Ctrl+J newline, N+1 deletes, queued key replay, 1-9 select, Esc restore, untrusted guard, standalone '.'")
 }
 
 func main() -> Int32 {

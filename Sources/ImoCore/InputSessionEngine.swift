@@ -100,6 +100,7 @@ public struct ClientQueryContext: Sendable, Equatable {
 
 public final class InputSessionEngine {
     public static let terminalPlaceholderMarkedText = "\u{200B}"
+    public static let candidatePageSize = 9
 
     public struct ComposingSession: Sendable, Equatable {
         public let originalRomaji: String
@@ -466,6 +467,34 @@ public final class InputSessionEngine {
             let hasShortcutModifier = modifiers.contains(.command)
                 || modifiers.contains(.control)
                 || modifiers.contains(.option)
+            if !hasShortcutModifier,
+               let scalar = character.unicodeScalars.first,
+               character.unicodeScalars.count == 1,
+               (0x31...0x39).contains(scalar.value)
+            {
+                let slotOffset = Int(scalar.value - 0x31)
+                let clampedSelected = max(0, min(session.selectedIndex, max(0, session.candidates.count - 1)))
+                let pageStart = (clampedSelected / Self.candidatePageSize) * Self.candidatePageSize
+                let targetIndex = pageStart + slotOffset
+                guard targetIndex < session.candidates.count else {
+                    return EngineOutput(handled: true)
+                }
+                let chosen = session.candidates[targetIndex]
+                conversionProvider.commit(selectedIndex: targetIndex)
+                conversionProvider.stopComposition()
+                updateCommittedContext(chosen)
+                buffer.reset()
+                state = .passthrough
+                return EngineOutput(
+                    handled: true,
+                    effects: [
+                        .insertText(chosen),
+                        .commitLearning(selectedIndex: targetIndex),
+                        .stopConversion,
+                        .hideCandidates,
+                    ]
+                )
+            }
             if !hasShortcutModifier,
                let scalar = character.unicodeScalars.first,
                character.unicodeScalars.count == 1,
