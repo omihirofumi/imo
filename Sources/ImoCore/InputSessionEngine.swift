@@ -20,6 +20,12 @@ public enum ImoEvent: Sendable, Equatable {
     case controlN
     case controlP
     case controlM
+    case controlK
+    case controlL
+    case controlSemicolon
+    case controlQuote
+    case controlB
+    case controlF
     case controlR
     case controlG
     case controlBracketLeft
@@ -33,6 +39,15 @@ public enum ImoEvent: Sendable, Equatable {
     case downArrow
     case leftArrow
     case rightArrow
+    case shiftLeftArrow
+    case shiftRightArrow
+    case optionLeftArrow
+    case optionRightArrow
+    case f6
+    case f7
+    case f8
+    case f9
+    case f10
     case navigationOrDelete
     case otherModifiedKey
     case syntheticDelete(keyUp: Bool)
@@ -76,8 +91,19 @@ public struct RegistrationDisplayState: Sendable, Equatable {
     }
 }
 
+public struct MarkedTextSegment: Sendable, Equatable {
+    public let text: String
+    public let isFocused: Bool
+
+    public init(text: String, isFocused: Bool) {
+        self.text = text
+        self.isFocused = isFocused
+    }
+}
+
 public enum EngineEffect: Sendable, Equatable {
     case setMarkedText(text: String, replacementRange: TextReplacementRange?)
+    case setMarkedSegments([MarkedTextSegment], replacementRange: TextReplacementRange?)
     case insertText(String)
     case showCandidates(CandidateDisplayState)
     case showRegistration(RegistrationDisplayState)
@@ -125,11 +151,31 @@ public final class InputSessionEngine {
     public static let terminalPlaceholderMarkedText = "\u{200B}"
     public static let candidatePageSize = 9
 
+    public struct LockedClause: Sendable, Equatable {
+        public let kana: String
+        public let romaji: String
+        public let committedText: String
+
+        public init(kana: String, romaji: String, committedText: String) {
+            self.kana = kana
+            self.romaji = romaji
+            self.committedText = committedText
+        }
+    }
+
     public struct ComposingSession: Sendable, Equatable {
         public let originalRomaji: String
-        public let readingHiragana: String
-        public let candidates: [String]
+        public let baseLeftContext: String
+        public var literalPrefixCount: Int
+        public var lockedClauses: [LockedClause]
+        public var activeKana: String
+        public var activeRomaji: String
+        public var remainingKana: String
+        public var remainingRomaji: String
+        public var remainingPreviewText: String
+        public var candidates: [String]
         public var selectedIndex: Int
+        public var isRangeAdjusted: Bool
         public let replacementRange: TextReplacementRange?
 
         public init(
@@ -137,26 +183,83 @@ public final class InputSessionEngine {
             readingHiragana: String,
             candidates: [String],
             selectedIndex: Int,
-            replacementRange: TextReplacementRange?
+            replacementRange: TextReplacementRange?,
+            baseLeftContext: String = "",
+            literalPrefixCount: Int = 0,
+            lockedClauses: [LockedClause] = [],
+            activeRomaji: String? = nil,
+            remainingKana: String = "",
+            remainingRomaji: String = "",
+            remainingPreviewText: String = "",
+            isRangeAdjusted: Bool = false
         ) {
             self.originalRomaji = originalRomaji
-            self.readingHiragana = readingHiragana
+            self.baseLeftContext = baseLeftContext
+            self.literalPrefixCount = literalPrefixCount
+            self.lockedClauses = lockedClauses
+            self.activeKana = readingHiragana
+            self.activeRomaji = activeRomaji ?? originalRomaji
+            self.remainingKana = remainingKana
+            self.remainingRomaji = remainingRomaji
+            self.remainingPreviewText = remainingPreviewText
             self.candidates = candidates
             self.selectedIndex = selectedIndex
+            self.isRangeAdjusted = isRangeAdjusted
             self.replacementRange = replacementRange
         }
 
-        public var selectedCandidate: String {
-            guard !candidates.isEmpty else { return originalRomaji }
+        public var readingHiragana: String {
+            activeKana
+        }
+
+        public var literalPrefix: String {
+            String(originalRomaji.prefix(literalPrefixCount))
+        }
+
+        public var convertingRomaji: String {
+            String(originalRomaji.dropFirst(literalPrefixCount))
+        }
+
+        public var lockedClausesText: String {
+            lockedClauses.map(\.committedText).joined()
+        }
+
+        public var activeSelectedCandidate: String {
+            guard !candidates.isEmpty else { return activeRomaji }
             let clamped = max(0, min(selectedIndex, candidates.count - 1))
             return candidates[clamped]
+        }
+
+        public var selectedCandidate: String {
+            literalPrefix + lockedClausesText + activeSelectedCandidate + remainingPreviewText
+        }
+
+        public var hasMultipleSegments: Bool {
+            isRangeAdjusted || literalPrefixCount > 0 || !lockedClauses.isEmpty || !remainingKana.isEmpty
+        }
+
+        public var markedSegments: [MarkedTextSegment] {
+            var segments: [MarkedTextSegment] = []
+            if !literalPrefix.isEmpty {
+                segments.append(MarkedTextSegment(text: literalPrefix, isFocused: false))
+            }
+            for clause in lockedClauses where !clause.committedText.isEmpty {
+                segments.append(MarkedTextSegment(text: clause.committedText, isFocused: false))
+            }
+            if !activeSelectedCandidate.isEmpty {
+                segments.append(MarkedTextSegment(text: activeSelectedCandidate, isFocused: true))
+            }
+            if !remainingPreviewText.isEmpty {
+                segments.append(MarkedTextSegment(text: remainingPreviewText, isFocused: false))
+            }
+            return segments
         }
 
         public var displayState: CandidateDisplayState {
             CandidateDisplayState(
                 candidates: candidates,
                 selectedIndex: selectedIndex,
-                originalRomaji: originalRomaji
+                originalRomaji: activeRomaji
             )
         }
     }
@@ -280,8 +383,12 @@ public final class InputSessionEngine {
 
         case .space, .returnKey, .escape, .tab,
              .upArrow, .downArrow, .leftArrow, .rightArrow,
+             .shiftLeftArrow, .shiftRightArrow, .optionLeftArrow, .optionRightArrow,
+             .f6, .f7, .f8, .f9, .f10,
              .navigationOrDelete, .otherModifiedKey,
-             .controlN, .controlP, .controlM, .controlR, .controlG, .controlBracketLeft:
+             .controlN, .controlP, .controlM, .controlK, .controlL,
+             .controlSemicolon, .controlQuote, .controlB, .controlF,
+             .controlR, .controlG, .controlBracketLeft:
             buffer.reset()
             return EngineOutput(handled: false)
 
@@ -329,7 +436,8 @@ public final class InputSessionEngine {
                 readingHiragana: reading,
                 candidates: candidates,
                 selectedIndex: 0,
-                replacementRange: range
+                replacementRange: range,
+                baseLeftContext: leftContext
             )
             buffer.reset()
             state = .composing(session)
@@ -361,7 +469,8 @@ public final class InputSessionEngine {
                 readingHiragana: reading,
                 candidates: candidates,
                 selectedIndex: 0,
-                replacementRange: nil
+                replacementRange: nil,
+                baseLeftContext: leftContext
             )
             buffer.reset()
             state = .deletingTerminalRomaji(
@@ -522,23 +631,84 @@ public final class InputSessionEngine {
         case .controlR:
             return enterRegistration(from: session)
 
-        case .returnKey, .controlM, .controlJ:
-            let committed = session.selectedCandidate
-            let index = session.selectedIndex
-            conversionProvider.commit(selectedIndex: index)
-            conversionProvider.stopComposition()
-            updateCommittedContext(committed)
-            buffer.reset()
-            state = .passthrough
-            return EngineOutput(
-                handled: true,
-                effects: [
-                    .insertText(committed),
-                    .commitLearning(selectedIndex: index),
-                    .stopConversion,
-                    .hideCandidates,
-                ]
-            )
+        case .returnKey, .controlM:
+            return commitEntireSession(session)
+
+        case .controlJ, .f6:
+            let hiragana = session.activeKana
+            if session.activeSelectedCandidate == hiragana {
+                return commitEntireSession(session)
+            }
+            selectOrInsertCandidate(hiragana, session: &mutableSession)
+            return renderComposing(mutableSession)
+
+        case .controlK, .f7:
+            let katakana = KanaKanjiConversionProvider.hiraganaToKatakana(session.activeKana)
+            selectOrInsertCandidate(katakana, session: &mutableSession)
+            return renderComposing(mutableSession)
+
+        case .f8:
+            let halfKana = KanaKanjiConversionProvider.toHalfWidthKatakana(session.activeKana)
+            selectOrInsertCandidate(halfKana, session: &mutableSession)
+            return renderComposing(mutableSession)
+
+        case .controlL, .f9:
+            let lower = KanaKanjiConversionProvider.toFullWidthRoman(session.activeRomaji.lowercased())
+            let upper = KanaKanjiConversionProvider.toFullWidthRoman(session.activeRomaji.uppercased())
+            let cap = KanaKanjiConversionProvider.toFullWidthRoman(KanaKanjiConversionProvider.capitalizedASCII(session.activeRomaji))
+            let next = nextCycledForm(current: session.activeSelectedCandidate, forms: [lower, upper, cap])
+            selectOrInsertCandidate(next, session: &mutableSession)
+            return renderComposing(mutableSession)
+
+        case .controlSemicolon, .controlQuote, .f10:
+            let lower = session.activeRomaji.lowercased()
+            let upper = session.activeRomaji.uppercased()
+            let cap = KanaKanjiConversionProvider.capitalizedASCII(session.activeRomaji)
+            let next = nextCycledForm(current: session.activeSelectedCandidate, forms: [lower, upper, cap])
+            selectOrInsertCandidate(next, session: &mutableSession)
+            return renderComposing(mutableSession)
+
+        case .shiftLeftArrow, .controlB:
+            return resizeActiveSpan(session: &mutableSession, delta: -1)
+
+        case .shiftRightArrow, .controlF:
+            return resizeActiveSpan(session: &mutableSession, delta: 1)
+
+        case .optionRightArrow:
+            guard session.literalPrefixCount + 1 < session.originalRomaji.count else {
+                return EngineOutput(handled: true)
+            }
+            return shiftLiteralPrefix(session: &mutableSession, delta: 1)
+
+        case .optionLeftArrow:
+            guard session.literalPrefixCount > 0 else {
+                return EngineOutput(handled: true)
+            }
+            return shiftLiteralPrefix(session: &mutableSession, delta: -1)
+
+        case .rightArrow:
+            guard session.isRangeAdjusted else {
+                return commitAndPassthrough(session)
+            }
+            guard !session.remainingKana.isEmpty else {
+                return EngineOutput(handled: true)
+            }
+            return lockActiveAndAdvance(session: &mutableSession, chosenText: session.activeSelectedCandidate, learningIndex: session.selectedIndex)
+
+        case .leftArrow:
+            guard session.isRangeAdjusted else {
+                return commitAndPassthrough(session)
+            }
+            guard !session.lockedClauses.isEmpty else {
+                return EngineOutput(handled: true)
+            }
+            return stepBackToPreviousClause(session: &mutableSession)
+
+        case .tab:
+            if session.isRangeAdjusted && !session.remainingKana.isEmpty {
+                return lockActiveAndAdvance(session: &mutableSession, chosenText: session.activeSelectedCandidate, learningIndex: session.selectedIndex)
+            }
+            return commitAndPassthrough(session)
 
         case .escape, .controlBracketLeft, .controlG:
             let original = session.originalRomaji
@@ -585,15 +755,19 @@ public final class InputSessionEngine {
                     return EngineOutput(handled: true)
                 }
                 let chosen = session.candidates[targetIndex]
+                if !session.remainingKana.isEmpty {
+                    return lockActiveAndAdvance(session: &mutableSession, chosenText: chosen, learningIndex: targetIndex)
+                }
+                let committed = session.literalPrefix + session.lockedClausesText + chosen
                 conversionProvider.commit(selectedIndex: targetIndex)
                 conversionProvider.stopComposition()
-                updateCommittedContext(chosen)
+                updateCommittedContext(committed)
                 buffer.reset()
                 state = .passthrough
                 return EngineOutput(
                     handled: true,
                     effects: [
-                        .insertText(chosen),
+                        .insertText(committed),
                         .commitLearning(selectedIndex: targetIndex),
                         .stopConversion,
                         .hideCandidates,
@@ -672,28 +846,218 @@ public final class InputSessionEngine {
             state = .passthrough
             return EngineOutput(handled: false, effects: [.stopConversion, .hideCandidates])
 
-        case .tab, .leftArrow, .rightArrow, .navigationOrDelete,
-             .otherModifiedKey, .controlH, .commandV:
-            let committed = session.selectedCandidate
-            let index = session.selectedIndex
-            conversionProvider.commit(selectedIndex: index)
-            conversionProvider.stopComposition()
-            buffer.reset()
-            lastCommittedContext = ""
-            state = .passthrough
-            return EngineOutput(
-                handled: false,
-                effects: [
-                    .insertText(committed),
-                    .commitLearning(selectedIndex: index),
-                    .stopConversion,
-                    .hideCandidates,
-                ]
-            )
+        case .navigationOrDelete, .otherModifiedKey, .controlH, .commandV:
+            return commitAndPassthrough(session)
 
         case .activate, .syntheticDelete, .syntheticSentinel, .terminalDeleteTimeout:
             return EngineOutput(handled: false)
         }
+    }
+
+    private func commitEntireSession(_ session: ComposingSession) -> EngineOutput {
+        let committed = session.selectedCandidate
+        let index = session.selectedIndex
+        conversionProvider.commit(selectedIndex: index)
+        conversionProvider.stopComposition()
+        updateCommittedContext(committed)
+        buffer.reset()
+        state = .passthrough
+        return EngineOutput(
+            handled: true,
+            effects: [
+                .insertText(committed),
+                .commitLearning(selectedIndex: index),
+                .stopConversion,
+                .hideCandidates,
+            ]
+        )
+    }
+
+    private func commitAndPassthrough(_ session: ComposingSession) -> EngineOutput {
+        let committed = session.selectedCandidate
+        let index = session.selectedIndex
+        conversionProvider.commit(selectedIndex: index)
+        conversionProvider.stopComposition()
+        buffer.reset()
+        lastCommittedContext = ""
+        state = .passthrough
+        return EngineOutput(
+            handled: false,
+            effects: [
+                .insertText(committed),
+                .commitLearning(selectedIndex: index),
+                .stopConversion,
+                .hideCandidates,
+            ]
+        )
+    }
+
+    private func selectOrInsertCandidate(_ target: String, session: inout ComposingSession) {
+        if let existing = session.candidates.firstIndex(of: target) {
+            session.selectedIndex = existing
+        } else {
+            session.candidates.append(target)
+            session.selectedIndex = session.candidates.count - 1
+        }
+    }
+
+    private func nextCycledForm(current: String, forms: [String]) -> String {
+        var uniqueForms: [String] = []
+        for form in forms where !uniqueForms.contains(form) {
+            uniqueForms.append(form)
+        }
+        guard !uniqueForms.isEmpty else { return current }
+        if let idx = uniqueForms.firstIndex(of: current) {
+            return uniqueForms[(idx + 1) % uniqueForms.count]
+        }
+        return uniqueForms[0]
+    }
+
+    private func resizeActiveSpan(session: inout ComposingSession, delta: Int) -> EngineOutput {
+        session.isRangeAdjusted = true
+        let combinedKana = session.activeKana + session.remainingKana
+        guard !combinedKana.isEmpty else {
+            return renderComposing(session)
+        }
+        let targetLength = max(1, min(combinedKana.count, session.activeKana.count + delta))
+        if targetLength == session.activeKana.count {
+            return renderComposing(session)
+        }
+
+        let newActiveKana = String(combinedKana.prefix(targetLength))
+        let newRemainingKana = String(combinedKana.dropFirst(targetLength))
+        let lengths = session.lockedClauses.map(\.kana.count) + [newActiveKana.count, newRemainingKana.count]
+        let slices = KanaKanjiConversionProvider.romajiSubstringsForKanaRanges(
+            romaji: session.convertingRomaji,
+            kanaLengths: lengths
+        )
+        let activeRomaji = slices.count >= 2 ? slices[slices.count - 2] : newActiveKana
+        let remainingRomaji = slices.count >= 1 ? slices[slices.count - 1] : newRemainingKana
+
+        session.activeKana = newActiveKana
+        session.activeRomaji = activeRomaji
+        session.remainingKana = newRemainingKana
+        session.remainingRomaji = remainingRomaji
+
+        let leftContext = String((session.baseLeftContext + session.literalPrefix + session.lockedClausesText).suffix(40))
+        if newRemainingKana.isEmpty {
+            session.remainingPreviewText = ""
+        } else {
+            let previewResult = conversionProvider.convertKana(
+                newRemainingKana,
+                rawRomaji: remainingRomaji,
+                leftContext: leftContext
+            )
+            session.remainingPreviewText = previewResult.candidates.first ?? newRemainingKana
+        }
+
+        let activeResult = conversionProvider.convertKana(
+            newActiveKana,
+            rawRomaji: activeRomaji,
+            leftContext: leftContext
+        )
+        session.candidates = activeResult.candidates.isEmpty ? [activeRomaji] : activeResult.candidates
+        session.selectedIndex = 0
+        return renderComposing(session)
+    }
+
+    private func lockActiveAndAdvance(
+        session: inout ComposingSession,
+        chosenText: String,
+        learningIndex: Int?
+    ) -> EngineOutput {
+        if let learningIndex {
+            conversionProvider.commit(selectedIndex: learningIndex)
+        }
+        session.lockedClauses.append(LockedClause(
+            kana: session.activeKana,
+            romaji: session.activeRomaji,
+            committedText: chosenText
+        ))
+        let nextKana = session.remainingKana
+        let nextRomaji = session.remainingRomaji
+        session.activeKana = nextKana
+        session.activeRomaji = nextRomaji
+        session.remainingKana = ""
+        session.remainingRomaji = ""
+        session.remainingPreviewText = ""
+        session.isRangeAdjusted = true
+
+        let leftContext = String((session.baseLeftContext + session.literalPrefix + session.lockedClausesText).suffix(40))
+        let result = conversionProvider.convertKana(nextKana, rawRomaji: nextRomaji, leftContext: leftContext)
+        session.candidates = result.candidates.isEmpty ? [nextRomaji] : result.candidates
+        session.selectedIndex = 0
+        return renderComposing(session)
+    }
+
+    private func stepBackToPreviousClause(session: inout ComposingSession) -> EngineOutput {
+        guard let previous = session.lockedClauses.popLast() else {
+            return EngineOutput(handled: true)
+        }
+        let newRemainingKana = session.activeKana + session.remainingKana
+        let newRemainingRomaji = session.activeRomaji + session.remainingRomaji
+        session.activeKana = previous.kana
+        session.activeRomaji = previous.romaji
+        session.remainingKana = newRemainingKana
+        session.remainingRomaji = newRemainingRomaji
+        session.isRangeAdjusted = true
+
+        let leftContext = String((session.baseLeftContext + session.literalPrefix + session.lockedClausesText).suffix(40))
+        if newRemainingKana.isEmpty {
+            session.remainingPreviewText = ""
+        } else {
+            let previewResult = conversionProvider.convertKana(
+                newRemainingKana,
+                rawRomaji: newRemainingRomaji,
+                leftContext: String((leftContext + previous.committedText).suffix(40))
+            )
+            session.remainingPreviewText = previewResult.candidates.first ?? newRemainingKana
+        }
+
+        let activeResult = conversionProvider.convertKana(
+            previous.kana,
+            rawRomaji: previous.romaji,
+            leftContext: leftContext
+        )
+        session.candidates = activeResult.candidates.isEmpty ? [previous.romaji] : activeResult.candidates
+        if let prevIndex = session.candidates.firstIndex(of: previous.committedText) {
+            session.selectedIndex = prevIndex
+        } else {
+            session.selectedIndex = 0
+        }
+        return renderComposing(session)
+    }
+
+    private func shiftLiteralPrefix(session: inout ComposingSession, delta: Int) -> EngineOutput {
+        session.literalPrefixCount += delta
+        session.isRangeAdjusted = true
+        session.lockedClauses = []
+        session.remainingKana = ""
+        session.remainingRomaji = ""
+        session.remainingPreviewText = ""
+
+        let converting = session.convertingRomaji
+        let leftContext = String((session.baseLeftContext + session.literalPrefix).suffix(40))
+        let result = conversionProvider.convert(romaji: converting, leftContext: leftContext)
+        session.activeRomaji = converting
+        session.activeKana = result.hiragana.isEmpty ? converting : result.hiragana
+        session.candidates = result.candidates.isEmpty ? [converting] : result.candidates
+        session.selectedIndex = 0
+        return renderComposing(session)
+    }
+
+    private func renderComposing(_ session: ComposingSession, replacementRange: TextReplacementRange? = nil) -> EngineOutput {
+        state = .composing(session)
+        let textEffect: EngineEffect = session.hasMultipleSegments
+            ? .setMarkedSegments(session.markedSegments, replacementRange: replacementRange)
+            : .setMarkedText(text: session.selectedCandidate, replacementRange: replacementRange)
+        return EngineOutput(
+            handled: true,
+            effects: [
+                textEffect,
+                .showCandidates(session.displayState),
+            ]
+        )
     }
 
     private func enterRegistration(from session: ComposingSession) -> EngineOutput {
@@ -720,14 +1084,7 @@ public final class InputSessionEngine {
 
     private func returnToParentComposing(_ parent: ComposingSession) -> EngineOutput {
         conversionProvider.stopComposition()
-        state = .composing(parent)
-        return EngineOutput(
-            handled: true,
-            effects: [
-                .setMarkedText(text: parent.selectedCandidate, replacementRange: nil),
-                .showCandidates(parent.displayState),
-            ]
-        )
+        return renderComposing(parent)
     }
 
     private func handleRegistering(_ event: ImoEvent, session: RegistrationSession) -> EngineOutput {
@@ -877,7 +1234,11 @@ public final class InputSessionEngine {
                 reg.errorMessage = "\(error)"
                 return renderRegistration(reg)
             }
-            let committed = reg.wordText
+            if !reg.parentSession.remainingKana.isEmpty {
+                var parent = reg.parentSession
+                return lockActiveAndAdvance(session: &parent, chosenText: reg.wordText, learningIndex: nil)
+            }
+            let committed = reg.parentSession.literalPrefix + reg.parentSession.lockedClausesText + reg.wordText
             conversionProvider.stopComposition()
             updateCommittedContext(committed)
             buffer.reset()
@@ -968,14 +1329,7 @@ public final class InputSessionEngine {
         }
         let count = session.candidates.count
         session.selectedIndex = (session.selectedIndex + delta + count) % count
-        state = .composing(session)
-        return EngineOutput(
-            handled: true,
-            effects: [
-                .setMarkedText(text: session.selectedCandidate, replacementRange: nil),
-                .showCandidates(session.displayState),
-            ]
-        )
+        return renderComposing(session)
     }
 
     private func effectiveLeftContext(from context: ClientQueryContext, replacingCount: Int) -> String {

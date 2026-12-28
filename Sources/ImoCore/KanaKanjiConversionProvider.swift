@@ -28,11 +28,19 @@ public struct ConversionResultSet: Sendable, Equatable {
 
 public protocol ConversionProviding {
     func convert(romaji: String, leftContext: String) -> ConversionResultSet
+    func convertKana(_ hiragana: String, rawRomaji: String, leftContext: String) -> ConversionResultSet
     func commit(selectedIndex: Int)
     func stopComposition()
 }
 
+public extension ConversionProviding {
+    func convertKana(_ hiragana: String, rawRomaji: String, leftContext: String) -> ConversionResultSet {
+        convert(romaji: hiragana, leftContext: leftContext)
+    }
+}
+
 public final class KanaKanjiConversionProvider: ConversionProviding {
+    public static let versionString = "Imo Version 0.2.0"
     public static let defaultModelFilename = "zenz-v3.1-small.gguf"
     private static let defaultDictionaryBundleName = "AzooKeyKanaKanjiConverter_KanaKanjiConverterModuleWithDefaultDictionary.bundle"
 
@@ -294,7 +302,6 @@ public final class KanaKanjiConversionProvider: ConversionProviding {
     }
 
     public func convert(romaji: String, leftContext: String = "") -> ConversionResultSet {
-        let start = CFAbsoluteTimeGetCurrent()
         guard !romaji.isEmpty else {
             return ConversionResultSet(
                 candidates: [],
@@ -305,26 +312,67 @@ public final class KanaKanjiConversionProvider: ConversionProviding {
                 elapsedMilliseconds: 0
             )
         }
-
         reloadUserDictionaryIfNeeded()
+        return convertComposingText(
+            Self.makeComposingText(fromRomaji: romaji),
+            rawInput: romaji,
+            leftContext: leftContext,
+            allowLeadingASCIIPrefixSplit: true,
+            updateLastCandidates: true
+        )
+    }
+
+    public func convertKana(_ hiragana: String, rawRomaji: String, leftContext: String = "") -> ConversionResultSet {
+        guard !hiragana.isEmpty else {
+            return ConversionResultSet(
+                candidates: [],
+                originalRomaji: rawRomaji,
+                hiragana: "",
+                katakana: "",
+                usedZenzai: false,
+                elapsedMilliseconds: 0
+            )
+        }
+        reloadUserDictionaryIfNeeded()
+        return convertComposingText(
+            Self.makeDirectComposingText(fromKana: hiragana),
+            rawInput: rawRomaji,
+            leftContext: leftContext,
+            allowLeadingASCIIPrefixSplit: true,
+            updateLastCandidates: true
+        )
+    }
+
+    private func convertComposingText(
+        _ composingText: ComposingText,
+        rawInput: String,
+        leftContext: String,
+        allowLeadingASCIIPrefixSplit: Bool,
+        updateLastCandidates: Bool
+    ) -> ConversionResultSet {
+        let start = CFAbsoluteTimeGetCurrent()
         converter.stopComposition()
 
-        let composingText = Self.makeComposingText(fromRomaji: romaji)
         let hiragana = composingText.convertTarget
         let katakana = Self.hiraganaToKatakana(hiragana)
         let exactUserWords = exactUserWordsByRuby[katakana] ?? []
 
-        let hasAlphanumeric = romaji.unicodeScalars.contains { scalar in
-            (0x61...0x7A).contains(scalar.value) || (0x30...0x39).contains(scalar.value)
+        let hasAlphanumeric = rawInput.unicodeScalars.contains { scalar in
+            (0x61...0x7A).contains(scalar.value)
+                || (0x41...0x5A).contains(scalar.value)
+                || (0x30...0x39).contains(scalar.value)
+                || scalar.value >= 0x3000
         }
         if !hasAlphanumeric && exactUserWords.isEmpty {
             // Skip Zenzai inference on pure punctuation so output stays deterministic and low-latency.
-            let candidates = Self.punctuationOnlyCandidates(for: romaji, mappedJapanese: hiragana)
-            lastCandidateObjects = Array(repeating: nil, count: candidates.count)
+            let candidates = Self.punctuationOnlyCandidates(for: rawInput, mappedJapanese: hiragana)
+            if updateLastCandidates {
+                lastCandidateObjects = Array(repeating: nil, count: candidates.count)
+            }
             let elapsed = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
             return ConversionResultSet(
                 candidates: candidates,
-                originalRomaji: romaji,
+                originalRomaji: rawInput,
                 hiragana: hiragana,
                 katakana: katakana,
                 usedZenzai: false,
@@ -367,7 +415,7 @@ public final class KanaKanjiConversionProvider: ConversionProviding {
             specialCandidateProviders: KanaKanjiConverter.defaultSpecialCandidateProviders,
             zenzaiMode: zenzaiMode,
             preloadDictionary: true,
-            metadata: .init(versionString: "Imo Version 0.1.3")
+            metadata: .init(versionString: Self.versionString)
         )
 
         let result = converter.requestCandidates(composingText, options: options)
@@ -416,10 +464,10 @@ public final class KanaKanjiConversionProvider: ConversionProviding {
                 specialCandidateProviders: KanaKanjiConverter.defaultSpecialCandidateProviders,
                 zenzaiMode: .off,
                 preloadDictionary: true,
-                metadata: .init(versionString: "Imo Version 0.1.3")
+                metadata: .init(versionString: Self.versionString)
             )
             converter.stopComposition()
-            let fallbackResult = converter.requestCandidates(Self.makeComposingText(fromRomaji: romaji), options: fallbackOptions)
+            let fallbackResult = converter.requestCandidates(composingText, options: fallbackOptions)
             let fallbackFullMatches = fallbackResult.mainResults.filter { candidate in
                 let rubyLength = candidate.data.reduce(0) { $0 + $1.ruby.count }
                 return rubyLength == targetRubyCount || candidate.rubyCount == targetRubyCount
@@ -427,6 +475,21 @@ public final class KanaKanjiConversionProvider: ConversionProviding {
             if let top = fallbackFullMatches.first, usesUserDictionary(top) {
                 userDictFullMatches = fallbackFullMatches.filter(usesUserDictionary)
             }
+        }
+
+        var asciiPrefixCandidates: [String] = []
+        if allowLeadingASCIIPrefixSplit,
+           exactUserWords.isEmpty,
+           let split = Self.splitLeadingASCIIWordAndJapaneseSuffix(hiragana: hiragana, rawInput: rawInput)
+        {
+            let suffixResult = convertComposingText(
+                Self.makeDirectComposingText(fromKana: split.japaneseSuffix),
+                rawInput: split.japaneseSuffix,
+                leftContext: leftContext + split.asciiPrefix,
+                allowLeadingASCIIPrefixSplit: false,
+                updateLastCandidates: false
+            )
+            asciiPrefixCandidates = suffixResult.candidates.map { split.asciiPrefix + $0 }
         }
 
         for word in exactUserWords {
@@ -437,6 +500,10 @@ public final class KanaKanjiConversionProvider: ConversionProviding {
 
         for candidate in userDictFullMatches {
             appendCandidate(candidate.text, object: candidate)
+        }
+
+        for rescued in asciiPrefixCandidates {
+            appendCandidate(rescued, object: nil)
         }
 
         if !fullMatchCandidates.isEmpty {
@@ -451,14 +518,16 @@ public final class KanaKanjiConversionProvider: ConversionProviding {
 
         appendCandidate(hiragana, object: nil)
         appendCandidate(katakana, object: nil)
-        appendCandidate(romaji, object: nil)
+        appendCandidate(rawInput, object: nil)
 
-        lastCandidateObjects = orderedObjects
+        if updateLastCandidates {
+            lastCandidateObjects = orderedObjects
+        }
 
         let elapsed = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
         return ConversionResultSet(
             candidates: orderedTexts,
-            originalRomaji: romaji,
+            originalRomaji: rawInput,
             hiragana: hiragana,
             katakana: katakana,
             usedZenzai: modelURL != nil,
@@ -495,6 +564,143 @@ public final class KanaKanjiConversionProvider: ConversionProviding {
 
     public static func katakanaToHiragana(_ text: String) -> String {
         shiftKanaScalars(text, in: 0x30A1...0x30F6, delta: -0x60)
+    }
+
+    public static func toFullWidthRoman(_ text: String) -> String {
+        var scalars = String.UnicodeScalarView()
+        scalars.reserveCapacity(text.unicodeScalars.count)
+        for scalar in text.unicodeScalars {
+            if scalar.value == 0x20, let fullSpace = UnicodeScalar(0x3000) {
+                scalars.append(fullSpace)
+            } else if (0x21...0x7E).contains(scalar.value),
+                      let shifted = UnicodeScalar(scalar.value + 0xFEE0)
+            {
+                scalars.append(shifted)
+            } else {
+                scalars.append(scalar)
+            }
+        }
+        return String(scalars)
+    }
+
+    public static func toHalfWidthKatakana(_ text: String) -> String {
+        let katakana = hiraganaToKatakana(text)
+        return katakana.applyingTransform(.fullwidthToHalfwidth, reverse: false) ?? katakana
+    }
+
+    public static func capitalizedASCII(_ text: String) -> String {
+        var result = ""
+        result.reserveCapacity(text.count)
+        var didCapitalize = false
+        for ch in text {
+            if ch.isASCII && ch.isLetter {
+                if !didCapitalize {
+                    result.append(contentsOf: ch.uppercased())
+                    didCapitalize = true
+                } else {
+                    result.append(contentsOf: ch.lowercased())
+                }
+            } else {
+                result.append(ch)
+            }
+        }
+        return result
+    }
+
+    public static func romajiSubstringsForKanaRanges(romaji: String, kanaLengths: [Int]) -> [String] {
+        guard !kanaLengths.isEmpty else { return [] }
+        let romajiChars = Array(romaji)
+        let composingText = makeComposingText(fromRomaji: romaji)
+        let kanaChars = Array(composingText.convertTarget)
+        let totalKana = kanaChars.count
+        let boundaryMap = composingText.inputIndexToSurfaceIndexMap()
+
+        var surfaceToInput: [Int: Int] = [0: 0, totalKana: romajiChars.count]
+        for (inputIdx, surfaceIdx) in boundaryMap where inputIdx <= romajiChars.count {
+            if surfaceIdx == totalKana {
+                surfaceToInput[surfaceIdx] = romajiChars.count
+            } else if let existing = surfaceToInput[surfaceIdx] {
+                surfaceToInput[surfaceIdx] = min(existing, inputIdx)
+            } else {
+                surfaceToInput[surfaceIdx] = inputIdx
+            }
+        }
+
+        var slices: [String] = []
+        slices.reserveCapacity(kanaLengths.count)
+        var cursor = 0
+        for length in kanaLengths {
+            let clampedLength = max(0, min(length, totalKana - cursor))
+            let end = cursor + clampedLength
+            defer { cursor = end }
+            guard clampedLength > 0 else {
+                slices.append("")
+                continue
+            }
+            if let iStart = surfaceToInput[cursor], let iEnd = surfaceToInput[end], iStart <= iEnd {
+                slices.append(String(romajiChars[iStart..<iEnd]))
+            } else {
+                let kanaSlice = String(kanaChars[cursor..<end])
+                slices.append(kanaSlice.applyingTransform(.latinToHiragana, reverse: true) ?? kanaSlice)
+            }
+        }
+        return slices
+    }
+
+    private static func splitLeadingASCIIWordAndJapaneseSuffix(hiragana: String, rawInput: String) -> (asciiPrefix: String, japaneseSuffix: String)? {
+        let hChars = Array(hiragana)
+        let rChars = Array(rawInput)
+        var hIdx = 0
+        var rIdx = 0
+        var asciiPrefix = ""
+        var hasLowercaseLetter = false
+
+        while hIdx < hChars.count {
+            let ch = hChars[hIdx]
+            if ch.unicodeScalars.count == 1,
+               let scalar = ch.unicodeScalars.first,
+               (0x21...0x7E).contains(scalar.value)
+            {
+                if (0x61...0x7A).contains(scalar.value) {
+                    hasLowercaseLetter = true
+                }
+                asciiPrefix.append(ch)
+                if rIdx < rChars.count && rChars[rIdx] == ch {
+                    rIdx += 1
+                }
+                hIdx += 1
+            } else if ch == "っ",
+                      hIdx + 1 < hChars.count,
+                      let nextScalar = hChars[hIdx + 1].unicodeScalars.first,
+                      hChars[hIdx + 1].unicodeScalars.count == 1,
+                      (0x61...0x7A).contains(nextScalar.value),
+                      rIdx < rChars.count,
+                      rChars[rIdx] == hChars[hIdx + 1]
+            {
+                // roman2kana turns doubled consonants in abbreviations (ssh, http, css) into "っ" + second consonant.
+                asciiPrefix.append(rChars[rIdx])
+                hasLowercaseLetter = true
+                rIdx += 1
+                hIdx += 1
+            } else {
+                break
+            }
+        }
+
+        guard hasLowercaseLetter, !asciiPrefix.isEmpty, hIdx < hChars.count else {
+            return nil
+        }
+        guard let firstRemainderScalar = hChars[hIdx].unicodeScalars.first, firstRemainderScalar.value >= 0x3000 else {
+            return nil
+        }
+        return (asciiPrefix, String(hChars[hIdx...]))
+    }
+
+    private static func makeDirectComposingText(fromKana hiragana: String) -> ComposingText {
+        var composingText = ComposingText()
+        let elements = hiragana.map { ComposingText.InputElement(piece: .character($0), inputStyle: .direct) }
+        composingText.insertAtCursorPosition(elements)
+        return composingText
     }
 
     private static func shiftKanaScalars(_ text: String, in range: ClosedRange<UInt32>, delta: Int32) -> String {

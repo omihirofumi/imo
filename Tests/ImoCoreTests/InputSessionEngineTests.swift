@@ -321,10 +321,13 @@ struct InputSessionEngineTests {
         #expect(engine.state == .passthrough)
     }
 
-    @Test("Ctrl+J during composing commits selected candidate without leaking newline")
+    @Test("Ctrl+J during composing switches kanji to hiragana, then commits hiragana on second press")
     func controlJWhileComposingCommitsAndConsumesEvent() {
         let stub = StubConversionProvider()
         stub.stubbedResults["shiteoite"] = ["しておいて", "シテオイテ"]
+        stub.stubbedHiragana["shiteoite"] = "しておいて"
+        stub.stubbedResults["henkan"] = ["変換", "へんかん"]
+        stub.stubbedHiragana["henkan"] = "へんかん"
 
         let engine = InputSessionEngine(
             conversionProvider: stub,
@@ -361,6 +364,28 @@ struct InputSessionEngineTests {
         #expect(engine.lastCommittedContext == "しておいて")
         #expect(stub.committedIndices == [0])
         #expect(stub.stopCount == 1)
+
+        for ch in "henkan" {
+            _ = engine.handle(.character(ch, modifiers: []))
+        }
+        _ = engine.handle(.controlJ)
+        for _ in 0..<7 {
+            _ = engine.handle(.backspace)
+        }
+        _ = engine.handle(.syntheticSentinel(keyUp: false))
+
+        let toHiragana = engine.handle(.controlJ)
+        #expect(toHiragana.handled)
+        #expect(toHiragana.effects.contains(.setMarkedText(text: "へんかん", replacementRange: nil)))
+        guard case .composing = engine.state else {
+            Issue.record("Expected first Ctrl+J on kanji candidate to stay in .composing with hiragana selected")
+            return
+        }
+
+        let commitHiragana = engine.handle(.controlJ)
+        #expect(commitHiragana.handled)
+        #expect(commitHiragana.effects.contains(.insertText("へんかん")))
+        #expect(engine.state == .passthrough)
     }
 
     @Test("cancelComposition cleans up active sessions without inserting text")
@@ -756,5 +781,163 @@ struct InputSessionEngineTests {
         #expect(registered.count == 1)
         #expect(registered[0].0 == "ぷるりく")
         #expect(registered[0].1 == "Pull Request")
+    }
+
+    @Test("Character-type shortcuts match macOS home-row order and cycle romaji casings")
+    func characterTypeShortcutsDuringComposing() {
+        let stub = StubConversionProvider()
+        stub.stubbedResults["meritto"] = ["利点", "メリット"]
+        stub.stubbedHiragana["meritto"] = "めりっと"
+
+        let engine = InputSessionEngine(
+            conversionProvider: stub,
+            queryClient: { buffer in
+                ClientQueryContext(
+                    bundleIdentifier: "com.apple.TextEdit",
+                    selectedRangeLocation: buffer.utf16Count,
+                    selectedRangeLength: 0,
+                    precedingText: buffer.text,
+                    leftContext: ""
+                )
+            },
+            isAccessibilityTrusted: { true }
+        )
+
+        for ch in "meritto" {
+            _ = engine.handle(.character(ch, modifiers: []))
+        }
+        _ = engine.handle(.controlJ)
+
+        let kata = engine.handle(.controlK)
+        #expect(kata.effects.contains(.setMarkedText(text: "メリット", replacementRange: nil)))
+
+        let halfKata = engine.handle(.f8)
+        #expect(halfKata.effects.contains(.setMarkedText(text: "ﾒﾘｯﾄ", replacementRange: nil)))
+
+        let fullLower = engine.handle(.controlL)
+        #expect(fullLower.effects.contains(.setMarkedText(text: "ｍｅｒｉｔｔｏ", replacementRange: nil)))
+        let fullUpper = engine.handle(.f9)
+        #expect(fullUpper.effects.contains(.setMarkedText(text: "ＭＥＲＩＴＴＯ", replacementRange: nil)))
+        let fullCap = engine.handle(.controlL)
+        #expect(fullCap.effects.contains(.setMarkedText(text: "Ｍｅｒｉｔｔｏ", replacementRange: nil)))
+
+        let halfLower = engine.handle(.controlSemicolon)
+        #expect(halfLower.effects.contains(.setMarkedText(text: "meritto", replacementRange: nil)))
+        let halfUpper = engine.handle(.controlQuote)
+        #expect(halfUpper.effects.contains(.setMarkedText(text: "MERITTO", replacementRange: nil)))
+        let halfCap = engine.handle(.f10)
+        #expect(halfCap.effects.contains(.setMarkedText(text: "Meritto", replacementRange: nil)))
+
+        let hira = engine.handle(.f6)
+        #expect(hira.effects.contains(.setMarkedText(text: "めりっと", replacementRange: nil)))
+        let commitHira = engine.handle(.controlJ)
+        #expect(commitHira.effects.contains(.insertText("めりっと")))
+        #expect(engine.state == .passthrough)
+    }
+
+    @Test("Right-edge span resizing, clause navigation, digit advance, and left-edge prefix shift")
+    func spanResizingClauseNavigationAndPrefixShift() {
+        let stub = StubConversionProvider()
+        stub.stubbedResults["kyouha"] = ["今日は"]
+        stub.stubbedHiragana["kyouha"] = "きょうは"
+        stub.stubbedResults["きょう"] = ["今日", "京"]
+        stub.stubbedResults["は"] = ["は", "葉"]
+        stub.stubbedResults["きょ"] = ["虚"]
+        stub.stubbedResults["うは"] = ["うは"]
+        stub.stubbedResults["mainburanchi"] = ["まいんぶらんち"]
+        stub.stubbedHiragana["mainburanchi"] = "まいんぶらんち"
+        stub.stubbedResults["buranchi"] = ["ブランチ", "ぶらんち"]
+        stub.stubbedHiragana["buranchi"] = "ぶらんち"
+
+        let engine = InputSessionEngine(
+            conversionProvider: stub,
+            queryClient: { buffer in
+                ClientQueryContext(
+                    bundleIdentifier: "com.apple.TextEdit",
+                    selectedRangeLocation: buffer.utf16Count,
+                    selectedRangeLength: 0,
+                    precedingText: buffer.text,
+                    leftContext: ""
+                )
+            },
+            isAccessibilityTrusted: { true }
+        )
+
+        // Unadjusted Left/Right arrow still commits and passes through.
+        for ch in "kyouha" {
+            _ = engine.handle(.character(ch, modifiers: []))
+        }
+        _ = engine.handle(.controlJ)
+        let unadjustedRight = engine.handle(.rightArrow)
+        #expect(!unadjustedRight.handled)
+        #expect(unadjustedRight.effects.contains(.insertText("今日は")))
+
+        // Shift+Left enters range-adjusted mode, emits thick/single segments, and navigates clauses.
+        for ch in "kyouha" {
+            _ = engine.handle(.character(ch, modifiers: []))
+        }
+        _ = engine.handle(.controlJ)
+        let shrink = engine.handle(.shiftLeftArrow)
+        #expect(shrink.handled)
+        #expect(shrink.effects.contains(.setMarkedSegments([
+            MarkedTextSegment(text: "今日", isFocused: true),
+            MarkedTextSegment(text: "は", isFocused: false),
+        ], replacementRange: nil)))
+
+        let shrinkMore = engine.handle(.controlB)
+        #expect(shrinkMore.effects.contains(.setMarkedSegments([
+            MarkedTextSegment(text: "虚", isFocused: true),
+            MarkedTextSegment(text: "うは", isFocused: false),
+        ], replacementRange: nil)))
+
+        let expand = engine.handle(.controlF)
+        #expect(expand.effects.contains(.setMarkedSegments([
+            MarkedTextSegment(text: "今日", isFocused: true),
+            MarkedTextSegment(text: "は", isFocused: false),
+        ], replacementRange: nil)))
+
+        // Digit 2 picks "京" and advances to remaining "は" instead of committing early.
+        let pickFirstClause = engine.handle(.character("2", modifiers: []))
+        #expect(pickFirstClause.handled)
+        #expect(pickFirstClause.effects.contains(.setMarkedSegments([
+            MarkedTextSegment(text: "京", isFocused: false),
+            MarkedTextSegment(text: "は", isFocused: true),
+        ], replacementRange: nil)))
+
+        // Left arrow pulls previous locked clause back into focus.
+        let back = engine.handle(.leftArrow)
+        #expect(back.handled)
+        #expect(back.effects.contains(.setMarkedSegments([
+            MarkedTextSegment(text: "京", isFocused: true),
+            MarkedTextSegment(text: "は", isFocused: false),
+        ], replacementRange: nil)))
+
+        let forward = engine.handle(.rightArrow)
+        #expect(forward.handled)
+        #expect(forward.effects.contains(.setMarkedSegments([
+            MarkedTextSegment(text: "京", isFocused: false),
+            MarkedTextSegment(text: "は", isFocused: true),
+        ], replacementRange: nil)))
+
+        let commitAll = engine.handle(.returnKey)
+        #expect(commitAll.effects.contains(.insertText("京は")))
+
+        // Option+Right peels off literal ASCII prefix one char at a time.
+        for ch in "mainburanchi" {
+            _ = engine.handle(.character(ch, modifiers: []))
+        }
+        _ = engine.handle(.controlJ)
+        for _ in 0..<4 {
+            _ = engine.handle(.optionRightArrow)
+        }
+        let optionLeft = engine.handle(.optionLeftArrow)
+        #expect(optionLeft.handled)
+        let optionRightAgain = engine.handle(.optionRightArrow)
+        #expect(optionRightAgain.effects.contains(.setMarkedSegments([
+            MarkedTextSegment(text: "main", isFocused: false),
+            MarkedTextSegment(text: "ブランチ", isFocused: true),
+        ], replacementRange: nil)))
+        let commitPrefixed = engine.handle(.returnKey)
+        #expect(commitPrefixed.effects.contains(.insertText("mainブランチ")))
     }
 }

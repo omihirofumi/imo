@@ -110,4 +110,29 @@ struct ConversionIntegrationTests {
         try store.remove(reading: "imo")
         #expect(provider.convert(romaji: "imo").candidates.first != "Imo")
     }
+
+    @Test("Rescues unconverted leading ASCII prefixes and slices romaji by kana boundaries")
+    func rescuesASCIIPrefixesAndSlicesRomaji() {
+        let sshKey = Self.provider.convert(romaji: "sshki-")
+        #expect(sshKey.candidates.first == "sshキー")
+
+        let http = Self.provider.convert(romaji: "httpni")
+        #expect(http.candidates.first == "httpに")
+
+        let v2 = Self.provider.convert(romaji: "v2ni")
+        #expect(v2.candidates.first == "v2に")
+
+        let counter = Self.provider.convert(romaji: "3tsu")
+        #expect(counter.candidates.first == "3つ" || counter.candidates.first == "三つ")
+
+        let slices = KanaKanjiConversionProvider.romajiSubstringsForKanaRanges(
+            romaji: "kyouhameritto",
+            kanaLengths: [4, 4]
+        )
+        #expect(slices == ["kyouha", "meritto"])
+
+        #expect(KanaKanjiConversionProvider.toFullWidthRoman("abc-1") == "ａｂｃ−１" || KanaKanjiConversionProvider.toFullWidthRoman("abc-1") == "ａｂｃ－１")
+        #expect(KanaKanjiConversionProvider.toHalfWidthKatakana("めりっと") == "ﾒﾘｯﾄ")
+        #expect(KanaKanjiConversionProvider.capitalizedASCII("meritto") == "Meritto")
+    }
 }

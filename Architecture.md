@@ -18,7 +18,7 @@
 
 - `.passthrough`: 全キーを `handled: false` でアプリへ素通しし、対象 ASCII 文字だけ `RomajiBuffer` に記録する。`activateServer` 時は `com.apple.keylayout.ABC` を指定して US 配列入力を固定する。
 - `.deletingTerminalRomaji`: `Ctrl + J` 直後にプレースホルダーの未確定文字列（`\u{200B}`）を設定して Ghostty / Rex の `0x0A` 漏洩を防ぎつつ、`N + 1` 個の合成削除と `kVK_F20` センチネルの完了を待つ状態。先頭 1 個目の削除でプレースホルダーを消去し、残り `N` 個を PTY へ通す。余分な打鍵はキューに退避し、センチネル受信後に未確定表示を出してから順再生する。250ms タイムアウト時は、プレースホルダー消去と `N` 個の削除がすべて終わっていれば未確定表示へ進み、未完了なら（必要ならプレースホルダーも消去して）`.passthrough` へ安全に復帰する。
-- `.composing`: 候補選択中。`Space` / `Ctrl + N` / `Down`、`Shift + Space` / `Ctrl + P` / `Up` で候補を移動し、末尾候補の次へ進むか `Ctrl + R` を押すと `.registering` へ移る。`Enter` / `Ctrl + M` / `Ctrl + J` で確定して `handled: true` を返し、`0x0A` の漏洩を防ぐ。
+- `.composing`: 候補選択中。`literalPrefix` / `lockedClauses` / `activeSpan` / `remainingKana` の 4 区間で保持し、追加の合成 Backspace なしで範囲伸縮（`Shift + ←/→` / `Ctrl + B/F`）、文節移動（`←/→`）、左端英字の切り離し（`Option + ←/→`）、macOS 標準順の文字種切替（`Ctrl + J` / `K` / `L` / `;` / `'`、`F6`–`F10`）を行う。複数セグメント時は `activeSpan` を太下線（`NSUnderlineStyle.thick`）、他を細下線として描画し、アンカー位置を注目文節へ追従させる。末尾候補の次へ進むか `Ctrl + R` を押すと `.registering` へ移る。
 - `.registering`: SKK 方式のインライン辞書登録中。クライアントのフォーカスを奪わない非アクティブ `CandidatePanel` と `▼<よみ>【<単語>】` の未確定表示で入力を受け、英大文字・空白・記号・`Cmd + V` ペースト・末尾ローマ字に対する再帰的な `Ctrl + J` かな漢字変換を処理する。`Enter` / `Ctrl + M` で `UserDictionaryStore` へ保存して即座に確定挿入し、`Esc` / `Ctrl + [` / `Ctrl + G` または空入力での `Enter` で元の `.composing` へ戻る。
 
 ## クライアント別の置換戦略

@@ -502,6 +502,13 @@ private func verifyTerminalE2E(mode: SimulatedRexClient.Mode, provider: KanaKanj
                     selectedRange: NSRange(location: text.utf16.count, length: 0),
                     replacementRange: NSRange(location: NSNotFound, length: 0)
                 )
+            case .setMarkedSegments(let segments, _):
+                let joined = segments.map(\.text).joined()
+                client.setMarkedText(
+                    joined,
+                    selectedRange: NSRange(location: joined.utf16.count, length: 0),
+                    replacementRange: NSRange(location: NSNotFound, length: 0)
+                )
             case .insertText(let text):
                 client.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
             case .replayQueuedEvent(let queued):
@@ -922,13 +929,39 @@ func runE2EVerify() throws {
         isAccessibilityTrusted: { true }
     )
 
+    var lastMarkedAttributed: NSAttributedString?
     func applyCocoa(_ effects: [EngineEffect]) {
         for effect in effects {
             switch effect {
             case .setMarkedText(let text, let replacement):
+                lastMarkedAttributed = nil
                 let range = replacement.map { NSRange(location: $0.location, length: $0.length) }
                     ?? NSRange(location: NSNotFound, length: NSNotFound)
                 textView.setMarkedText(text, selectedRange: NSRange(location: text.utf16.count, length: 0), replacementRange: range)
+            case .setMarkedSegments(let segments, let replacement):
+                let attributed = NSMutableAttributedString()
+                var focusedLocation: Int?
+                for (index, segment) in segments.enumerated() where !segment.text.isEmpty {
+                    if segment.isFocused && focusedLocation == nil {
+                        focusedLocation = attributed.length
+                    }
+                    let style = segment.isFocused ? NSUnderlineStyle.thick.rawValue : NSUnderlineStyle.single.rawValue
+                    attributed.append(NSAttributedString(
+                        string: segment.text,
+                        attributes: [
+                            .underlineStyle: style,
+                            .markedClauseSegment: index,
+                        ]
+                    ))
+                }
+                lastMarkedAttributed = attributed
+                let range = replacement.map { NSRange(location: $0.location, length: $0.length) }
+                    ?? NSRange(location: NSNotFound, length: NSNotFound)
+                textView.setMarkedText(
+                    attributed,
+                    selectedRange: NSRange(location: focusedLocation ?? attributed.length, length: 0),
+                    replacementRange: range
+                )
             case .insertText(let text):
                 textView.insertText(text, replacementRange: NSRange(location: NSNotFound, length: NSNotFound))
             case .replayQueuedEvent(let ev):
@@ -1007,7 +1040,45 @@ func runE2EVerify() throws {
     guard digitSelect.handled, textView.string == "git push しておいてa。しておいて。．", cocoaEngine.buffer.isEmpty else {
         throw CLIError.message("Cocoa digit '2' selection failed: handled=\(digitSelect.handled) text='\(textView.string)' buffer='\(cocoaEngine.buffer.text)'")
     }
-    print("[OK] Cocoa NSTextView E2E: replacementRange, Space/Shift+Space, 1-9 select, auto-commit, Esc cancel, standalone '.'")
+
+    typeCocoa("meritto")
+    applyCocoa(cocoaEngine.handle(.controlJ).effects)
+    applyCocoa(cocoaEngine.handle(.controlK).effects)
+    guard textView.string.hasSuffix("メリット") else {
+        throw CLIError.message("Cocoa Ctrl+K katakana failed: text='\(textView.string)'")
+    }
+    applyCocoa(cocoaEngine.handle(.returnKey).effects)
+
+    typeCocoa("mainburanchi")
+    applyCocoa(cocoaEngine.handle(.controlJ).effects)
+    for _ in 0..<4 {
+        applyCocoa(cocoaEngine.handle(.optionRightArrow).effects)
+    }
+    guard textView.string.hasSuffix("mainブランチ") else {
+        throw CLIError.message("Cocoa Option+Right prefix split failed: text='\(textView.string)'")
+    }
+    let markedRange = textView.markedRange()
+    guard textView.selectedRange().location == markedRange.location + 4 else {
+        throw CLIError.message("Cocoa focused segment selection mismatch: selected=\(textView.selectedRange()) marked=\(markedRange)")
+    }
+    let firstUnderline = lastMarkedAttributed?.attribute(.underlineStyle, at: 0, effectiveRange: nil) as? Int
+    let lastUnderline = lastMarkedAttributed?.attribute(.underlineStyle, at: max(0, (lastMarkedAttributed?.length ?? 1) - 1), effectiveRange: nil) as? Int
+    guard firstUnderline == NSUnderlineStyle.single.rawValue && lastUnderline == NSUnderlineStyle.thick.rawValue else {
+        throw CLIError.message("Cocoa multi-segment underline mismatch: first=\(String(describing: firstUnderline)) last=\(String(describing: lastUnderline))")
+    }
+    applyCocoa(cocoaEngine.handle(.returnKey).effects)
+
+    typeCocoa("henkan")
+    applyCocoa(cocoaEngine.handle(.controlJ).effects)
+    applyCocoa(cocoaEngine.handle(.shiftLeftArrow).effects)
+    applyCocoa(cocoaEngine.handle(.shiftLeftArrow).effects)
+    applyCocoa(cocoaEngine.handle(.rightArrow).effects)
+    applyCocoa(cocoaEngine.handle(.controlK).effects)
+    applyCocoa(cocoaEngine.handle(.returnKey).effects)
+    guard textView.string.hasSuffix("カン") else {
+        throw CLIError.message("Cocoa Shift+Left + Right + Ctrl+K clause split failed: text='\(textView.string)'")
+    }
+    print("[OK] Cocoa NSTextView E2E: replacementRange, Space/Shift+Space, 1-9 select, auto-commit, Esc cancel, standalone '.', Ctrl+K, Option+Right, Shift+Left+Right")
 
     try verifyTerminalE2E(mode: .rexHandleEvent, provider: provider)
     try verifyTerminalE2E(mode: .ghosttyInterpretKeyEvents, provider: provider)
