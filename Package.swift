@@ -66,6 +66,7 @@ let package = Package(
                 .unsafeFlags([
                     "-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Imo.app/Contents/Frameworks",
                     "-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Applications/Imo.app/Contents/Frameworks",
+                    "-Xlinker", "-rpath", "-Xlinker", "@executable_path/../share/imo/bundle/Contents/Frameworks",
                 ]),
             ]
         ),

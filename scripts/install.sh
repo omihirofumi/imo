@@ -22,6 +22,12 @@ if [[ -d "${DEST_APP}" ]]; then
   OLD_CDHASH="$(printf '%s\n' "${OLD_SIGN_INFO}" | awk -F= '/^CDHash=/{print $2; exit}' || true)"
 fi
 
+LEGACY_HM_APP="${HOME}/Applications/Home Manager Apps/Imo.app"
+if [[ -d "${LEGACY_HM_APP}" ]]; then
+  "${LSREGISTER}" -u "${LEGACY_HM_APP}" 2>/dev/null || true
+  rm -rf "${LEGACY_HM_APP}"
+fi
+
 pkill -x Imo 2>/dev/null || true
 rm -rf "${DEST_APP}"
 cp -R "${STAGING_APP}" "${DEST_APP}"
@@ -46,7 +52,7 @@ open -g "${DEST_APP}"
 sleep 0.5
 "${RELEASE_DIR}/ImoCtl" register "${DEST_APP}" --select
 
-killall imklaunchagent TextInputMenuAgent 2>/dev/null || true
+killall -9 imklaunchagent TextInputMenuAgent 2>/dev/null || true
 sleep 1
 "${RELEASE_DIR}/ImoCtl" register "${DEST_APP}" --select
 "${RELEASE_DIR}/ImoCtl" doctor

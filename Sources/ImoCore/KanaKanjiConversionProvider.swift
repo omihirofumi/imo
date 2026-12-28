@@ -84,6 +84,7 @@ public final class KanaKanjiConversionProvider: ConversionProviding {
         if let execDir = Bundle.main.executableURL?.deletingLastPathComponent() {
             resourceDirs.append(execDir.appendingPathComponent("../Imo.app/Contents/Resources", isDirectory: true).standardizedFileURL)
             resourceDirs.append(execDir.appendingPathComponent("../Applications/Imo.app/Contents/Resources", isDirectory: true).standardizedFileURL)
+            resourceDirs.append(execDir.appendingPathComponent("../share/imo/bundle/Contents/Resources", isDirectory: true).standardizedFileURL)
         }
         var candidateRoots: [URL] = []
         for resourceURL in resourceDirs {
@@ -266,7 +267,7 @@ public final class KanaKanjiConversionProvider: ConversionProviding {
             specialCandidateProviders: KanaKanjiConverter.defaultSpecialCandidateProviders,
             zenzaiMode: zenzaiMode,
             preloadDictionary: true,
-            metadata: .init(versionString: "Imo Version 0.1.0")
+            metadata: .init(versionString: "Imo Version 0.1.1")
         )
 
         let result = converter.requestCandidates(composingText, options: options)

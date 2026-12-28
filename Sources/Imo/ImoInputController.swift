@@ -410,12 +410,12 @@ public final class ImoInputController: IMKInputController {
     }
 
     public override func commitComposition(_ sender: Any!) {
+        // commitComposition: lives only on the unimplemented NSObject(IMKServerInput) informal protocol, so calling super throws NSInvalidArgumentException.
         let state = self.state
         nonisolated(unsafe) let senderRef = sender
         MainActor.assumeIsolated {
             state.commitComposition(client: senderRef as? any IMKTextInput)
         }
-        super.commitComposition(sender)
     }
 
     public override func cancelComposition() {
