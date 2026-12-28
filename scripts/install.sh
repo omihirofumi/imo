@@ -51,8 +51,4 @@ fi
 open -g "${DEST_APP}"
 sleep 0.5
 "${RELEASE_DIR}/ImoCtl" register "${DEST_APP}" --select
-
-killall -9 imklaunchagent TextInputMenuAgent 2>/dev/null || true
-sleep 1
-"${RELEASE_DIR}/ImoCtl" register "${DEST_APP}" --select
 "${RELEASE_DIR}/ImoCtl" doctor

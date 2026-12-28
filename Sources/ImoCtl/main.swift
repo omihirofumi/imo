@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import Carbon
+import Darwin
 import Foundation
 import ImoCore
 import InputMethodKit
@@ -8,6 +9,7 @@ import InputMethodKit
 private let appBundleID = "io.github.omihirofumi.inputmethod.Imo"
 private let inputModeID = "io.github.omihirofumi.inputmethod.Imo.Ascii"
 private let lsregisterPath = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+private let hitoolboxFrameworkPath = "/System/Library/Frameworks/Carbon.framework/Versions/A/Frameworks/HIToolbox.framework/Versions/A/HIToolbox"
 private let expectedModelSHA256 = "4de930c06bef8c263aa1aa40684af206db4ce1b96375b3b8ed0ea508e0b14f6c"
 
 enum CLIError: Error, CustomStringConvertible {
@@ -93,49 +95,57 @@ private func cleanupDuplicateLaunchServicesRegistrations(keeping canonicalURL: U
     _ = shellOutput(lsregisterPath, ["-f", canonicalPath])
 }
 
-private func ensureHIToolboxEnabledInputSources() -> Bool {
-    let domain = "com.apple.HIToolbox" as CFString
-    let key = "AppleEnabledInputSources" as CFString
-    var entries = (CFPreferencesCopyAppValue(key, domain) as? [[String: Any]]) ?? []
-
-    let hasMode = entries.contains {
-        ($0["Bundle ID"] as? String) == appBundleID
-            && ($0["Input Mode"] as? String) == inputModeID
-            && ($0["InputSourceKind"] as? String) == "Input Mode"
+private func loadHIToolboxSymbol<T>(_ name: String, as type: T.Type) -> T? {
+    guard let handle = dlopen(hitoolboxFrameworkPath, RTLD_LAZY | RTLD_NOLOAD)
+            ?? dlopen(hitoolboxFrameworkPath, RTLD_LAZY),
+          let sym = dlsym(handle, name)
+    else {
+        return nil
     }
-    let hasMethod = entries.contains {
-        ($0["Bundle ID"] as? String) == appBundleID
-            && ($0["InputSourceKind"] as? String) == "Keyboard Input Method"
-    }
+    return unsafeBitCast(sym, to: T.self)
+}
 
-    var changed = false
-    if !hasMode {
-        entries.append([
-            "Bundle ID": appBundleID,
-            "Input Mode": inputModeID,
-            "InputSourceKind": "Input Mode",
-        ])
-        changed = true
+private func inputSourceID(of source: TISInputSource) -> String? {
+    guard let rawID = TISGetInputSourceProperty(source, kTISPropertyInputSourceID) else {
+        return nil
     }
-    if !hasMethod {
-        entries.append([
-            "Bundle ID": appBundleID,
-            "InputSourceKind": "Keyboard Input Method",
-        ])
-        changed = true
+    return Unmanaged<CFString>.fromOpaque(rawID).takeUnretainedValue() as String
+}
+
+private func isInputSourceEnabled(_ source: TISInputSource) -> Bool {
+    guard let rawPtr = TISGetInputSourceProperty(source, kTISPropertyInputSourceIsEnabled) else {
+        return false
     }
+    return CFBooleanGetValue(Unmanaged<CFBoolean>.fromOpaque(rawPtr).takeUnretainedValue())
+}
 
-    guard changed else { return false }
+private func enableInputSourceAuthoritatively(_ source: TISInputSource) -> OSStatus {
+    // TISEnableInputSource (options = 0) redirects third-party IMs to Keyboard-Settings.extension without updating UIOrder, whereas option bit 1 (2) runs HIToolbox's authoritative enable path.
+    typealias EnableWithOptionsFn = @convention(c) (TISInputSource, Int) -> OSStatus
+    if let fn = loadHIToolboxSymbol("TISEnableInputSourceWithOptions", as: EnableWithOptionsFn.self) {
+        return fn(source, 2)
+    }
+    return TISEnableInputSource(source)
+}
 
-    CFPreferencesSetAppValue(key, entries as CFArray, domain)
-    CFPreferencesAppSynchronize(domain)
-    DistributedNotificationCenter.default().postNotificationName(
-        NSNotification.Name(rawValue: kTISNotifyEnabledKeyboardInputSourcesChanged as String),
-        object: nil,
-        userInfo: nil,
-        deliverImmediately: true
-    )
-    return true
+private func copySelectableInputSourceIDsInUIOrder() -> [String]? {
+    typealias CopyUIOrderFn = @convention(c) () -> Unmanaged<CFArray>?
+    guard let fn = loadHIToolboxSymbol("_TSMCopySelectableInputSourcesInUIOrder", as: CopyUIOrderFn.self),
+          let array = fn()?.takeRetainedValue()
+    else {
+        return nil
+    }
+    var ids: [String] = []
+    let count = CFArrayGetCount(array)
+    ids.reserveCapacity(count)
+    for index in 0..<count {
+        guard let rawPtr = CFArrayGetValueAtIndex(array, index) else { continue }
+        let source = Unmanaged<TISInputSource>.fromOpaque(rawPtr).takeUnretainedValue()
+        if let id = inputSourceID(of: source) {
+            ids.append(id)
+        }
+    }
+    return ids
 }
 
 func runRegister(appPath: String, selectAfterEnable: Bool) throws {
@@ -155,77 +165,74 @@ func runRegister(appPath: String, selectAfterEnable: Bool) throws {
     }
     print("TISRegisterInputSource OK: \(appURL.path)")
 
-    let prefsUpdated = ensureHIToolboxEnabledInputSources()
-    if prefsUpdated {
-        print("Updated com.apple.HIToolbox AppleEnabledInputSources for \(appBundleID)")
-    }
-
-    let candidates = [appBundleID, inputModeID]
-    var registeredSources: [TISInputSource] = []
+    var bundleSource: TISInputSource?
+    var modeSource: TISInputSource?
     for attempt in 0..<5 {
-        registeredSources.removeAll(keepingCapacity: true)
-        var allFound = true
-        for id in candidates {
-            let filter = [kTISPropertyInputSourceID as String: id] as CFDictionary
-            guard let list = TISCreateInputSourceList(filter, true)?.takeRetainedValue() as? [TISInputSource],
-                  !list.isEmpty
-            else {
-                allFound = false
-                continue
-            }
-            registeredSources.append(contentsOf: list)
+        let bundleFilter = [kTISPropertyInputSourceID as String: appBundleID] as CFDictionary
+        let modeFilter = [kTISPropertyInputSourceID as String: inputModeID] as CFDictionary
+        if let list = TISCreateInputSourceList(bundleFilter, true)?.takeRetainedValue() as? [TISInputSource] {
+            bundleSource = list.first
         }
-        if allFound { break }
+        if let list = TISCreateInputSourceList(modeFilter, true)?.takeRetainedValue() as? [TISInputSource] {
+            modeSource = list.first
+        }
+        if bundleSource != nil && modeSource != nil {
+            break
+        }
         if attempt < 4 {
             RunLoop.current.run(until: Date().addingTimeInterval(0.2))
         }
     }
 
-    for source in registeredSources {
-        let id: String
-        if let rawID = TISGetInputSourceProperty(source, kTISPropertyInputSourceID) {
-            id = Unmanaged<CFString>.fromOpaque(rawID).takeUnretainedValue() as String
-        } else {
-            id = inputModeID
-        }
-        let enableStatus = TISEnableInputSource(source)
-        if enableStatus == noErr {
-            print("TISEnableInputSource OK: \(id)")
-        } else {
-            print("TISEnableInputSource returned OSStatus \(enableStatus) for \(id)")
-        }
-    }
-
-    guard !registeredSources.isEmpty else {
+    guard let modeSource else {
         throw CLIError.message("Registered bundle but could not find input source \(inputModeID)")
     }
 
-    if prefsUpdated {
-        // SIGKILL prevents TextInputMenuAgent from flushing stale in-memory prefs back to cfprefsd.
-        _ = shellOutput("/usr/bin/killall", ["-9", "TextInputMenuAgent"])
-        RunLoop.current.run(until: Date().addingTimeInterval(0.5))
+    let inUIOrderBefore = copySelectableInputSourceIDsInUIOrder()?.contains(inputModeID) ?? false
+    if !inUIOrderBefore && (isInputSourceEnabled(modeSource) || (bundleSource.map(isInputSourceEnabled) ?? false)) {
+        _ = TISDisableInputSource(modeSource)
+        if let bundleSource {
+            _ = TISDisableInputSource(bundleSource)
+        }
+    }
+
+    if let bundleSource {
+        let bundleStatus = enableInputSourceAuthoritatively(bundleSource)
+        if bundleStatus == noErr {
+            print("TISEnableInputSourceWithOptions OK: \(appBundleID)")
+        } else {
+            print("TISEnableInputSourceWithOptions returned OSStatus \(bundleStatus) for \(appBundleID)")
+        }
+    }
+
+    let modeStatus = enableInputSourceAuthoritatively(modeSource)
+    guard modeStatus == noErr else {
+        throw CLIError.message("TISEnableInputSourceWithOptions failed for \(inputModeID) with OSStatus \(modeStatus)")
+    }
+    print("TISEnableInputSourceWithOptions OK: \(inputModeID)")
+
+    var finalUIOrder: [String]?
+    for attempt in 0..<10 {
+        finalUIOrder = copySelectableInputSourceIDsInUIOrder()
+        if finalUIOrder?.contains(inputModeID) == true {
+            break
+        }
+        if attempt < 9 {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        }
+    }
+    if let finalUIOrder, !finalUIOrder.contains(inputModeID) {
+        throw CLIError.message("Input source \(inputModeID) missing from selectable UIOrder list")
     }
 
     if selectAfterEnable {
-        let filter = [kTISPropertyInputSourceID as String: inputModeID] as CFDictionary
-        if let list = TISCreateInputSourceList(filter, true)?.takeRetainedValue() as? [TISInputSource],
-           let mode = list.first
-        {
-            let selectStatus = TISSelectInputSource(mode)
-            if selectStatus == noErr {
-                print("TISSelectInputSource OK: \(inputModeID)")
-                DistributedNotificationCenter.default().postNotificationName(
-                    NSNotification.Name(rawValue: kTISNotifySelectedKeyboardInputSourceChanged as String),
-                    object: nil,
-                    userInfo: nil,
-                    deliverImmediately: true
-                )
-            } else {
-                print("TISSelectInputSource returned OSStatus \(selectStatus) for \(inputModeID)")
-            }
+        let selectStatus = TISSelectInputSource(modeSource)
+        guard selectStatus == noErr else {
+            throw CLIError.message("TISSelectInputSource failed for \(inputModeID) with OSStatus \(selectStatus)")
         }
+        print("TISSelectInputSource OK: \(inputModeID)")
+        RunLoop.current.run(until: Date().addingTimeInterval(0.3))
     }
-    RunLoop.current.run(until: Date().addingTimeInterval(0.5))
 }
 
 func shellOutput(_ executable: String, _ arguments: [String]) -> (status: Int32, output: String) {
@@ -279,21 +286,20 @@ func runDoctor() -> Int32 {
 
     let filter = [kTISPropertyInputSourceID as String: inputModeID] as CFDictionary
     let activeList = TISCreateInputSourceList(filter, false)?.takeRetainedValue() as? [TISInputSource] ?? []
-    let hitoolbox = shellOutput("/usr/bin/defaults", ["read", "com.apple.HIToolbox", "AppleEnabledInputSources"])
-    let inHIToolboxPrefs = hitoolbox.status == 0 && hitoolbox.output.contains(appBundleID)
+    let thirdPartyPrefs = shellOutput("/usr/bin/defaults", ["read", "com.apple.inputsources", "AppleEnabledThirdPartyInputSources"])
+    let hitoolboxPrefs = shellOutput("/usr/bin/defaults", ["read", "com.apple.HIToolbox", "AppleEnabledInputSources"])
+    let inEnabledPrefs = (thirdPartyPrefs.status == 0 && thirdPartyPrefs.output.contains(inputModeID))
+        || (hitoolboxPrefs.status == 0 && hitoolboxPrefs.output.contains(inputModeID))
+    let inUIOrder = copySelectableInputSourceIDsInUIOrder()?.contains(inputModeID) ?? false
 
     if let list = TISCreateInputSourceList(filter, true)?.takeRetainedValue() as? [TISInputSource],
        let source = list.first
     {
-        var enabled = false
-        if let rawPtr = TISGetInputSourceProperty(source, kTISPropertyInputSourceIsEnabled) {
-            let cfBool = Unmanaged<CFBoolean>.fromOpaque(rawPtr).takeUnretainedValue()
-            enabled = CFBooleanGetValue(cfBool)
-        }
-        if enabled && !activeList.isEmpty && inHIToolboxPrefs {
-            print("[OK] TIS input source registered & enabled in menu bar (inHIToolboxPrefs=true): \(inputModeID)")
+        let enabled = isInputSourceEnabled(source)
+        if enabled && !activeList.isEmpty && inEnabledPrefs && inUIOrder {
+            print("[OK] TIS input source registered & enabled in menu bar (inEnabledPrefs=true, inUIOrder=true): \(inputModeID)")
         } else {
-            print("[FAIL] TIS input source incomplete (enabled=\(enabled), activeList=\(!activeList.isEmpty), inHIToolboxPrefs=\(inHIToolboxPrefs)): \(inputModeID)")
+            print("[FAIL] TIS input source incomplete (enabled=\(enabled), activeList=\(!activeList.isEmpty), inEnabledPrefs=\(inEnabledPrefs), inUIOrder=\(inUIOrder)): \(inputModeID)")
             hasFailure = true
         }
     } else {
@@ -780,16 +786,16 @@ func runE2EVerify() throws {
     try verifyTerminalE2E(mode: .rexHandleEvent, provider: provider)
     try verifyTerminalE2E(mode: .ghosttyInterpretKeyEvents, provider: provider)
     try verifyUntrustedRexNoNewlineLeak(provider: provider)
-    guard IMKInputController.instancesRespond(to: Selector(("activateServer:"))) else {
+    guard IMKInputController.instancesRespond(to: NSSelectorFromString("activateServer:")) else {
         throw CLIError.message("Expected IMKInputController to respond to activateServer:")
     }
-    guard IMKInputController.instancesRespond(to: Selector(("deactivateServer:"))) else {
+    guard IMKInputController.instancesRespond(to: NSSelectorFromString("deactivateServer:")) else {
         throw CLIError.message("Expected IMKInputController to respond to deactivateServer:")
     }
-    guard IMKInputController.instancesRespond(to: Selector(("hidePalettes"))) else {
+    guard IMKInputController.instancesRespond(to: NSSelectorFromString("hidePalettes")) else {
         throw CLIError.message("Expected IMKInputController to respond to hidePalettes")
     }
-    guard !IMKInputController.instancesRespond(to: Selector(("commitComposition:"))) else {
+    guard !IMKInputController.instancesRespond(to: NSSelectorFromString("commitComposition:")) else {
         throw CLIError.message("Expected IMKInputController not to implement commitComposition: on superclass")
     }
 
