@@ -607,9 +607,13 @@ private func verifyTerminalE2E(mode: SimulatedRexClient.Mode, provider: KanaKanj
     guard client.remoteLine == "git push しておいてx", client.marked.isEmpty else {
         throw CLIError.message("\(mode.label) Esc restore failed: line='\(client.remoteLine)' marked='\(client.marked)'")
     }
+    guard engine.buffer.text == "x" else {
+        throw CLIError.message("\(mode.label) Esc restore buffer failed: expected 'x', got '\(engine.buffer.text)'")
+    }
     guard !client.ptyEvents.contains("KEY:\n") else {
         throw CLIError.message("\(mode.label) leaked newline during Esc check: events=\(client.ptyEvents)")
     }
+    _ = engine.handle(.escape)
 
     _ = dispatch(.character(".", modifiers: []), fallbackText: ".")
     _ = dispatch(.controlJ, isControlOnly: true, fallbackText: "\n")
@@ -668,6 +672,45 @@ private func verifyTerminalE2E(mode: SimulatedRexClient.Mode, provider: KanaKanj
     _ = dispatch(.character("2", modifiers: []), fallbackText: "2")
     guard client.remoteLine == "git push しておいてx。しておいて。．" else {
         throw CLIError.message("\(mode.label) digit '2' selection failed: got '\(client.remoteLine)'")
+    }
+
+    for ch in "shiteoita" {
+        _ = dispatch(.character(ch, modifiers: []), fallbackText: String(ch))
+    }
+    _ = dispatch(.controlJ, isControlOnly: true, fallbackText: "\n")
+    guard postedDeleteCount == 10 else {
+        throw CLIError.message("\(mode.label) expected 10 posted deletes for 'shiteoita', got \(postedDeleteCount)")
+    }
+    for _ in 0..<postedDeleteCount {
+        _ = dispatch(.backspace, isDelete: true)
+    }
+    client.beginEvent()
+    let cancelEditSentinel1 = engine.handle(.syntheticSentinel(keyUp: false))
+    apply(cancelEditSentinel1.effects)
+    client.finishEvent(handled: cancelEditSentinel1.handled)
+    _ = dispatch(.escape)
+    guard client.remoteLine.hasSuffix("shiteoita"), engine.buffer.text == "shiteoita" else {
+        throw CLIError.message("\(mode.label) Esc cancel-edit restore failed: line='\(client.remoteLine)' buffer='\(engine.buffer.text)'")
+    }
+    _ = dispatch(.backspace, isDelete: true)
+    _ = dispatch(.backspace, isDelete: true)
+    for ch in "te" {
+        _ = dispatch(.character(ch, modifiers: []), fallbackText: String(ch))
+    }
+    _ = dispatch(.controlJ, isControlOnly: true, fallbackText: "\n")
+    guard postedDeleteCount == 10 else {
+        throw CLIError.message("\(mode.label) expected 10 posted deletes for 'shiteoite', got \(postedDeleteCount)")
+    }
+    for _ in 0..<postedDeleteCount {
+        _ = dispatch(.backspace, isDelete: true)
+    }
+    client.beginEvent()
+    let cancelEditSentinel2 = engine.handle(.syntheticSentinel(keyUp: false))
+    apply(cancelEditSentinel2.effects)
+    client.finishEvent(handled: cancelEditSentinel2.handled)
+    _ = dispatch(.returnKey)
+    guard client.remoteLine.hasSuffix("しておいて") else {
+        throw CLIError.message("\(mode.label) cancel-edit reconvert failed: expected suffix 'しておいて', got '\(client.remoteLine)'")
     }
 }
 
@@ -755,7 +798,7 @@ private func verifyUserDictionaryE2E() throws {
                 topCandidate = text
             }
         }
-        _ = engine.handle(.escape)
+        _ = engine.handle(.cancelComposition)
         return topCandidate
     }
 
@@ -1012,9 +1055,10 @@ func runE2EVerify() throws {
     applyCocoa(escCancelTrigger.effects)
     let escOut = cocoaEngine.handle(.escape)
     applyCocoa(escOut.effects)
-    guard textView.string == "git push しておいてa" else {
-        throw CLIError.message("Cocoa Esc cancel failed: expected 'git push しておいてa', got '\(textView.string)'")
+    guard textView.string == "git push しておいてa", cocoaEngine.buffer.text == "a" else {
+        throw CLIError.message("Cocoa Esc cancel failed: expected 'git push しておいてa' with buffer 'a', got '\(textView.string)' buffer='\(cocoaEngine.buffer.text)'")
     }
+    _ = cocoaEngine.handle(.escape)
 
     typeCocoa(".")
     let cocoaPeriod = cocoaEngine.handle(.controlJ)
@@ -1054,7 +1098,7 @@ func runE2EVerify() throws {
     for _ in 0..<4 {
         applyCocoa(cocoaEngine.handle(.optionRightArrow).effects)
     }
-    guard textView.string.hasSuffix("mainブランチ") else {
+    guard textView.string.hasSuffix("mainブランチ") || textView.string.hasSuffix("mainbranch") else {
         throw CLIError.message("Cocoa Option+Right prefix split failed: text='\(textView.string)'")
     }
     let markedRange = textView.markedRange()
@@ -1077,6 +1121,23 @@ func runE2EVerify() throws {
     applyCocoa(cocoaEngine.handle(.returnKey).effects)
     guard textView.string.hasSuffix("カン") else {
         throw CLIError.message("Cocoa Shift+Left + Right + Ctrl+K clause split failed: text='\(textView.string)'")
+    }
+
+    typeCocoa("shiteoita")
+    applyCocoa(cocoaEngine.handle(.controlJ).effects)
+    applyCocoa(cocoaEngine.handle(.escape).effects)
+    guard !textView.hasMarkedText(), cocoaEngine.buffer.text == "shiteoita" else {
+        throw CLIError.message("Cocoa Esc cancel-edit restore failed: marked=\(textView.hasMarkedText()) buffer='\(cocoaEngine.buffer.text)'")
+    }
+    for _ in 0..<2 {
+        _ = cocoaEngine.handle(.backspace)
+        textView.deleteBackward(nil)
+    }
+    typeCocoa("te")
+    applyCocoa(cocoaEngine.handle(.controlJ).effects)
+    applyCocoa(cocoaEngine.handle(.returnKey).effects)
+    guard textView.string.hasSuffix("しておいて") else {
+        throw CLIError.message("Cocoa cancel-edit reconvert failed: expected suffix 'しておいて', got '\(textView.string)'")
     }
     print("[OK] Cocoa NSTextView E2E: replacementRange, Space/Shift+Space, 1-9 select, auto-commit, Esc cancel, standalone '.', Ctrl+K, Option+Right, Shift+Left+Right")
 

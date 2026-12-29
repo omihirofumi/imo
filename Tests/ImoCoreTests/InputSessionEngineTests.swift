@@ -104,6 +104,7 @@ struct InputSessionEngineTests {
         let esc = engine.handle(.escape)
         #expect(esc.handled)
         #expect(esc.effects.contains(.insertText("k")))
+        #expect(engine.buffer.text == "k")
         #expect(engine.state == .passthrough)
     }
 
@@ -308,6 +309,7 @@ struct InputSessionEngineTests {
             return
         }
 
+        _ = engine.handle(.escape)
         _ = engine.handle(.escape)
         for ch in "abc" {
             _ = engine.handle(.character(ch, modifiers: []))
@@ -939,5 +941,103 @@ struct InputSessionEngineTests {
         ], replacementRange: nil)))
         let commitPrefixed = engine.handle(.returnKey)
         #expect(commitPrefixed.effects.contains(.insertText("mainブランチ")))
+    }
+
+    @Test("Cancel restores romaji buffer so edits and additions can be reconverted together")
+    func cancelRestoresBufferForEditAndReconvert() {
+        let stub = StubConversionProvider()
+        stub.stubbedResults["koreja"] = ["これじゃ", "koreja"]
+        stub.stubbedResults["korehatesuto"] = ["これはテスト", "korehatesuto"]
+        stub.stubbedHiragana["korehatesuto"] = "これはてすと"
+
+        var doc = "git push "
+        let cocoaEngine = InputSessionEngine(
+            conversionProvider: stub,
+            queryClient: { _ in
+                ClientQueryContext(
+                    bundleIdentifier: "com.apple.TextEdit",
+                    selectedRangeLocation: doc.utf16.count,
+                    selectedRangeLength: 0,
+                    precedingText: doc,
+                    leftContext: ""
+                )
+            },
+            isAccessibilityTrusted: { true }
+        )
+
+        for ch in "koreja" {
+            _ = cocoaEngine.handle(.character(ch, modifiers: []))
+            doc.append(ch)
+        }
+        _ = cocoaEngine.handle(.controlJ)
+        let cocoaEsc = cocoaEngine.handle(.escape)
+        #expect(cocoaEsc.handled)
+        #expect(cocoaEsc.effects.contains(.insertText("koreja")))
+        #expect(cocoaEngine.state == .passthrough)
+        #expect(cocoaEngine.buffer.text == "koreja")
+
+        _ = cocoaEngine.handle(.backspace)
+        doc.removeLast()
+        _ = cocoaEngine.handle(.backspace)
+        doc.removeLast()
+        for ch in "hatesuto" {
+            _ = cocoaEngine.handle(.character(ch, modifiers: []))
+            doc.append(ch)
+        }
+        let reconvert = cocoaEngine.handle(.controlJ)
+        #expect(reconvert.handled)
+        #expect(stub.lastLeftContext == "git push ")
+        #expect(reconvert.effects.contains(.setMarkedText(
+            text: "これはテスト",
+            replacementRange: TextReplacementRange(location: 9, length: 12)
+        )))
+
+        _ = cocoaEngine.handle(.shiftLeftArrow)
+        let cancelCtrlG = cocoaEngine.handle(.controlG)
+        #expect(cancelCtrlG.handled)
+        #expect(cancelCtrlG.effects.contains(.insertText("korehatesuto")))
+        #expect(cocoaEngine.state == .passthrough)
+        #expect(cocoaEngine.buffer.text == "korehatesuto")
+
+        _ = cocoaEngine.handle(.space(shift: false))
+        #expect(cocoaEngine.buffer.isEmpty)
+
+        let terminalEngine = InputSessionEngine(
+            conversionProvider: stub,
+            queryClient: { _ in
+                ClientQueryContext(
+                    bundleIdentifier: "com.superlogical.rex",
+                    selectedRangeLocation: nil,
+                    selectedRangeLength: 0,
+                    precedingText: nil,
+                    leftContext: ""
+                )
+            },
+            isAccessibilityTrusted: { true }
+        )
+
+        for ch in "koreja" {
+            _ = terminalEngine.handle(.character(ch, modifiers: []))
+        }
+        _ = terminalEngine.handle(.controlJ)
+        for _ in 0..<7 {
+            _ = terminalEngine.handle(.backspace)
+        }
+        _ = terminalEngine.handle(.syntheticSentinel(keyUp: false))
+
+        let cancelBracket = terminalEngine.handle(.controlBracketLeft)
+        #expect(cancelBracket.handled)
+        #expect(cancelBracket.effects.contains(.insertText("koreja")))
+        #expect(terminalEngine.state == .passthrough)
+        #expect(terminalEngine.buffer.text == "koreja")
+
+        _ = terminalEngine.handle(.controlH)
+        _ = terminalEngine.handle(.controlH)
+        for ch in "hatesuto" {
+            _ = terminalEngine.handle(.character(ch, modifiers: []))
+        }
+        let terminalReconvert = terminalEngine.handle(.controlJ)
+        #expect(terminalReconvert.handled)
+        #expect(terminalReconvert.effects.contains(.postTerminalDeletes(count: 13, romaji: "korehatesuto")))
     }
 }

@@ -714,6 +714,7 @@ public final class InputSessionEngine {
             let original = session.originalRomaji
             conversionProvider.stopComposition()
             buffer.reset()
+            buffer.recordString(original)
             state = .passthrough
             return EngineOutput(
                 handled: true,
