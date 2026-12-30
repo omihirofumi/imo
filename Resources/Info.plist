@@ -17,7 +17,7 @@
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.2.2</string>
+    <string>0.2.3</string>
     <key>CFBundleSignature</key>
     <string>????</string>
     <key>CFBundleSupportedPlatforms</key>
@@ -25,7 +25,7 @@
         <string>MacOSX</string>
     </array>
     <key>CFBundleVersion</key>
-    <string>7</string>
+    <string>8</string>
     <key>ComponentInputModeDict</key>
     <dict>
         <key>tsInputModeListKey</key>
@@ -43,6 +43,13 @@
                 <string>io.github.omihirofumi.inputmethod.Imo.Ascii</string>
                 <key>TISIntendedLanguage</key>
                 <string>ja</string>
+                <key>tsInputModeCharacterRepertoireKey</key>
+                <array>
+                    <string>Latn</string>
+                    <string>Hira</string>
+                    <string>Kana</string>
+                    <string>Hani</string>
+                </array>
                 <key>tsInputModeDefaultStateKey</key>
                 <true/>
                 <key>tsInputModeIsVisibleKey</key>
@@ -52,7 +59,7 @@
                 <key>tsInputModePrimaryInScriptKey</key>
                 <true/>
                 <key>tsInputModeScriptKey</key>
-                <string>smJapanese</string>
+                <string>smRoman</string>
             </dict>
         </dict>
         <key>tsVisibleInputModeOrderedArrayKey</key>
@@ -76,6 +83,13 @@
     <true/>
     <key>TISIntendedLanguage</key>
     <string>ja</string>
+    <key>tsInputMethodCharacterRepertoireKey</key>
+    <array>
+        <string>Latn</string>
+        <string>Hira</string>
+        <string>Kana</string>
+        <string>Hani</string>
+    </array>
     <key>tsInputMethodIconFileKey</key>
     <string>MenuIcon.tiff</string>
 </dict>

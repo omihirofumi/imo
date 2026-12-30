@@ -119,6 +119,27 @@ private func isInputSourceEnabled(_ source: TISInputSource) -> Bool {
     return CFBooleanGetValue(Unmanaged<CFBoolean>.fromOpaque(rawPtr).takeUnretainedValue())
 }
 
+private func isInputSourceASCIICapable(_ source: TISInputSource) -> Bool {
+    guard let rawPtr = TISGetInputSourceProperty(source, kTISPropertyInputSourceIsASCIICapable) else {
+        return false
+    }
+    return CFBooleanGetValue(Unmanaged<CFBoolean>.fromOpaque(rawPtr).takeUnretainedValue())
+}
+
+private func touchBundleForTISCacheInvalidation(_ appURL: URL) {
+    // HIToolbox's IntlFC cache skips re-reading Info.plist when bundle mtimes do not advance (e.g. Nix epoch timestamps).
+    let now = Date()
+    let infoPlistURL = appURL.appendingPathComponent("Contents/Info.plist")
+    let paths = [
+        infoPlistURL.path,
+        appURL.path,
+        appURL.deletingLastPathComponent().path,
+    ]
+    for path in paths {
+        try? FileManager.default.setAttributes([.modificationDate: now], ofItemAtPath: path)
+    }
+}
+
 private func enableInputSourceAuthoritatively(_ source: TISInputSource) -> OSStatus {
     // TISEnableInputSource (options = 0) redirects third-party IMs to Keyboard-Settings.extension without updating UIOrder, whereas option bit 1 (2) runs HIToolbox's authoritative enable path.
     typealias EnableWithOptionsFn = @convention(c) (TISInputSource, Int) -> OSStatus
@@ -158,6 +179,7 @@ func runRegister(appPath: String, selectAfterEnable: Bool) throws {
     }
 
     cleanupDuplicateLaunchServicesRegistrations(keeping: appURL)
+    touchBundleForTISCacheInvalidation(appURL)
 
     let registerStatus = TISRegisterInputSource(appURL as CFURL)
     if registerStatus != noErr {
@@ -209,7 +231,7 @@ func runRegister(appPath: String, selectAfterEnable: Bool) throws {
     guard modeStatus == noErr else {
         throw CLIError.message("TISEnableInputSourceWithOptions failed for \(inputModeID) with OSStatus \(modeStatus)")
     }
-    print("TISEnableInputSourceWithOptions OK: \(inputModeID)")
+    print("TISEnableInputSourceWithOptions OK: \(inputModeID) (asciiCapable=\(isInputSourceASCIICapable(modeSource)))")
 
     var finalUIOrder: [String]?
     for attempt in 0..<10 {
@@ -296,10 +318,11 @@ func runDoctor() -> Int32 {
        let source = list.first
     {
         let enabled = isInputSourceEnabled(source)
-        if enabled && !activeList.isEmpty && inEnabledPrefs && inUIOrder {
-            print("[OK] TIS input source registered & enabled in menu bar (inEnabledPrefs=true, inUIOrder=true): \(inputModeID)")
+        let asciiCapable = isInputSourceASCIICapable(source)
+        if enabled && !activeList.isEmpty && inEnabledPrefs && inUIOrder && asciiCapable {
+            print("[OK] TIS input source registered & enabled in menu bar (inEnabledPrefs=true, inUIOrder=true, asciiCapable=true): \(inputModeID)")
         } else {
-            print("[FAIL] TIS input source incomplete (enabled=\(enabled), activeList=\(!activeList.isEmpty), inEnabledPrefs=\(inEnabledPrefs), inUIOrder=\(inUIOrder)): \(inputModeID)")
+            print("[FAIL] TIS input source incomplete (enabled=\(enabled), activeList=\(!activeList.isEmpty), inEnabledPrefs=\(inEnabledPrefs), inUIOrder=\(inUIOrder), asciiCapable=\(asciiCapable)): \(inputModeID)")
             hasFailure = true
         }
     } else {

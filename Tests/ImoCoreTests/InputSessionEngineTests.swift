@@ -1,3 +1,4 @@
+import Foundation
 import ImoCore
 import Testing
 
@@ -1039,5 +1040,32 @@ struct InputSessionEngineTests {
         let terminalReconvert = terminalEngine.handle(.controlJ)
         #expect(terminalReconvert.handled)
         #expect(terminalReconvert.effects.contains(.postTerminalDeletes(count: 13, romaji: "korehatesuto")))
+    }
+
+    @Test("Bundle Info.plist declares Latin character repertoire for ASCII capability and matches versionString")
+    func bundleInfoPlistASCIICapableAndVersionSync() throws {
+        let infoPlistURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Resources/Info.plist")
+        let data = try Data(contentsOf: infoPlistURL)
+        let rawPlist = try PropertyListSerialization.propertyList(from: data, options: 0, format: nil)
+        let plist = try #require(rawPlist as? [String: Any])
+
+        let shortVersion = try #require(plist["CFBundleShortVersionString"] as? String)
+        #expect(!shortVersion.isEmpty)
+        #expect("Imo Version \(shortVersion)" == KanaKanjiConversionProvider.versionString)
+
+        let topLevelRepertoire = try #require(plist["tsInputMethodCharacterRepertoireKey"] as? [String])
+        #expect(topLevelRepertoire.contains("Latn"))
+
+        let componentDict = try #require(plist["ComponentInputModeDict"] as? [String: Any])
+        let modeList = try #require(componentDict["tsInputModeListKey"] as? [String: Any])
+        let asciiMode = try #require(modeList["io.github.omihirofumi.inputmethod.Imo.Ascii"] as? [String: Any])
+        #expect(asciiMode["tsInputModeScriptKey"] as? String == "smRoman")
+        #expect(asciiMode["TISIntendedLanguage"] as? String == "ja")
+        let modeRepertoire = try #require(asciiMode["tsInputModeCharacterRepertoireKey"] as? [String])
+        #expect(modeRepertoire.contains("Latn"))
     }
 }
