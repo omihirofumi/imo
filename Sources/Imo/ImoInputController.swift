@@ -1,4 +1,5 @@
 import AppKit
+import Carbon
 import ImoCore
 import InputMethodKit
 import os
@@ -194,7 +195,8 @@ private final class ImoControllerState {
         conversionProvider: any ConversionProviding,
         candidatePanel: CandidatePanel,
         userDictionaryStore: UserDictionaryStore = UserDictionaryStore(),
-        isAccessibilityTrusted: @escaping () -> Bool
+        isAccessibilityTrusted: @escaping () -> Bool,
+        isSecureInputActive: @escaping () -> Bool = { IsSecureEventInputEnabled() }
     ) {
         self.candidatePanel = candidatePanel
         self.engine = InputSessionEngine(
@@ -215,7 +217,8 @@ private final class ImoControllerState {
             },
             readClipboardText: {
                 NSPasteboard.general.string(forType: .string)
-            }
+            },
+            isSecureInputActive: isSecureInputActive
         )
     }
 
@@ -286,11 +289,16 @@ private final class ImoControllerState {
 
         let bundleID = client.bundleIdentifier()
         if ClientStrategy.isKnownTerminal(bundleIdentifier: bundleID) {
+            let precedingText = TerminalAccessibilityReader.queryPrecedingText(
+                bundleIdentifier: bundleID,
+                client: client,
+                maxUTF16Length: max(buffer.utf16Count + 16, 64)
+            )
             return ClientQueryContext(
                 bundleIdentifier: bundleID,
                 selectedRangeLocation: nil,
                 selectedRangeLength: 0,
-                precedingText: nil,
+                precedingText: precedingText,
                 leftContext: ""
             )
         }

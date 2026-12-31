@@ -63,15 +63,21 @@ struct RomajiBufferTests {
         #expect(buffer.text == "s")
     }
 
-    @Test("Treats uppercase ASCII as delimiter for Helix Normal mode compatibility")
-    func treatsUppercaseAsDelimiter() {
+    @Test("Records uppercase ASCII and keeps apostrophe limited to lowercase n")
+    func recordsUppercaseASCII() {
         var buffer = RomajiBuffer()
-        buffer.record(character: "A")
-        buffer.recordString("korehatest")
-        #expect(buffer.text == "korehatest")
+        buffer.recordString("aioeJ")
+        #expect(buffer.text == "aioeJ")
+        buffer.deleteLast()
+        #expect(buffer.text == "aioe")
 
-        buffer.record(character: "O")
-        #expect(buffer.isEmpty)
+        buffer.reset()
+        buffer.recordString("PRwo")
+        #expect(buffer.text == "PRwo")
+
+        buffer.reset()
+        buffer.recordString("N'a")
+        #expect(buffer.text == "a")
     }
 
     @Test("Deletes last character and enforces max capacity")
@@ -104,6 +110,43 @@ struct ClientStrategyTests {
             )
             #expect(strategy == .terminalBackspace(deleteCount: 9, romaji: "shiteoite"))
         }
+    }
+
+    @Test("Trims terminal delete range to longest suffix matching AX preceding text and falls back on mismatch")
+    func knownTerminalsTrimSuffixWithPrecedingText() {
+        var buffer = RomajiBuffer()
+        buffer.recordString("iaieo")
+
+        let rexTrimmed = ClientStrategy.decide(
+            bundleIdentifier: "com.superlogical.rex",
+            selectedRangeLocation: nil,
+            selectedRangeLength: 0,
+            precedingText: "    aieo",
+            buffer: buffer
+        )
+        #expect(rexTrimmed == .terminalBackspace(deleteCount: 4, romaji: "aieo"))
+
+        buffer.reset()
+        buffer.recordString("jjliaieo")
+        let ghosttyTrimmed = ClientStrategy.decide(
+            bundleIdentifier: "com.mitchellh.ghostty",
+            selectedRangeLocation: nil,
+            selectedRangeLength: 0,
+            precedingText: "    aieo",
+            buffer: buffer
+        )
+        #expect(ghosttyTrimmed == .terminalBackspace(deleteCount: 4, romaji: "aieo"))
+
+        buffer.reset()
+        buffer.recordString("aieo")
+        let fallback = ClientStrategy.decide(
+            bundleIdentifier: "com.superlogical.rex",
+            selectedRangeLocation: nil,
+            selectedRangeLength: 0,
+            precedingText: "unrelated TUI status",
+            buffer: buffer
+        )
+        #expect(fallback == .terminalBackspace(deleteCount: 4, romaji: "aieo"))
     }
 
     @Test("Uses native replacementRange when preceding text matches full buffer")

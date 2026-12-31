@@ -135,4 +135,42 @@ struct ConversionIntegrationTests {
         #expect(KanaKanjiConversionProvider.toHalfWidthKatakana("めりっと") == "ﾒﾘｯﾄ")
         #expect(KanaKanjiConversionProvider.capitalizedASCII("meritto") == "Meritto")
     }
+
+    @Test("Preserves uppercase ASCII literally and maps romaji slices across auto-flushed separators")
+    func preservesUppercaseASCIIAndMapsSlices() {
+        let prwo = Self.provider.convert(romaji: "PRwo")
+        #expect(prwo.candidates.first == "PRを")
+
+        let mid = Self.provider.convert(romaji: "korehaPRdesu")
+        #expect(mid.candidates.first == "これはPRです")
+
+        let nihonPR = Self.provider.convert(romaji: "nihonPR")
+        #expect(nihonPR.hiragana == "にほんPR")
+        if Self.provider.isZenzaiEnabled {
+            #expect(nihonPR.candidates.first == "日本PR")
+        } else {
+            #expect(nihonPR.candidates.contains("日本PR"))
+        }
+
+        let s3 = Self.provider.convert(romaji: "S3ni")
+        #expect(s3.candidates.first == "S3に")
+
+        let aiueO = Self.provider.convert(romaji: "aiueO")
+        #expect(aiueO.candidates.contains("あいうえO"))
+
+        let nihonPeriod = Self.provider.convert(romaji: "nihon.")
+        #expect(nihonPeriod.hiragana == "にほん。")
+
+        let nihonPRSlices = KanaKanjiConversionProvider.romajiSubstringsForKanaRanges(
+            romaji: "nihonPR",
+            kanaLengths: [3, 2]
+        )
+        #expect(nihonPRSlices == ["nihon", "PR"])
+
+        let midSlices = KanaKanjiConversionProvider.romajiSubstringsForKanaRanges(
+            romaji: "korehaPRdesu",
+            kanaLengths: [3, 2, 2]
+        )
+        #expect(midSlices == ["koreha", "PR", "desu"])
+    }
 }

@@ -330,22 +330,28 @@ public final class InputSessionEngine {
     private let isAccessibilityTrusted: () -> Bool
     private let registerUserWord: (String, String) throws -> Void
     private let readClipboardText: () -> String?
+    private let isSecureInputActive: () -> Bool
 
     public init(
         conversionProvider: any ConversionProviding,
         queryClient: @escaping (RomajiBuffer) -> ClientQueryContext,
         isAccessibilityTrusted: @escaping () -> Bool,
         registerUserWord: @escaping (String, String) throws -> Void = { _, _ in },
-        readClipboardText: @escaping () -> String? = { nil }
+        readClipboardText: @escaping () -> String? = { nil },
+        isSecureInputActive: @escaping () -> Bool = { false }
     ) {
         self.conversionProvider = conversionProvider
         self.queryClient = queryClient
         self.isAccessibilityTrusted = isAccessibilityTrusted
         self.registerUserWord = registerUserWord
         self.readClipboardText = readClipboardText
+        self.isSecureInputActive = isSecureInputActive
     }
 
     public func handle(_ event: ImoEvent) -> EngineOutput {
+        if !Self.bypassesSecureInputGuard(event), isSecureInputActive() {
+            return handleSecureInput()
+        }
         switch state {
         case .passthrough:
             return handlePassthrough(event)
@@ -1306,9 +1312,53 @@ public final class InputSessionEngine {
         return renderRegistration(reg)
     }
 
+    private static func bypassesSecureInputGuard(_ event: ImoEvent) -> Bool {
+        switch event {
+        case .activate, .deactivate, .commitComposition, .cancelComposition,
+             .syntheticDelete, .syntheticSentinel, .terminalDeleteTimeout:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func handleSecureInput() -> EngineOutput {
+        buffer.reset()
+        lastCommittedContext = ""
+        switch state {
+        case .passthrough:
+            return EngineOutput(handled: false)
+        case .deletingTerminalRomaji(let clearingPlaceholder, _, _, _):
+            state = .passthrough
+            conversionProvider.stopComposition()
+            var effects: [EngineEffect] = [.stopConversion, .hideCandidates]
+            if clearingPlaceholder {
+                effects.insert(.setMarkedText(text: "", replacementRange: nil), at: 0)
+            }
+            return EngineOutput(handled: false, effects: effects)
+        case .composing, .registering:
+            state = .passthrough
+            conversionProvider.stopComposition()
+            return EngineOutput(
+                handled: false,
+                effects: [
+                    .setMarkedText(text: "", replacementRange: nil),
+                    .stopConversion,
+                    .hideCandidates,
+                ]
+            )
+        }
+    }
+
     private static func trailingRomaji(in text: String) -> String {
         var buffer = RomajiBuffer()
-        buffer.recordString(text)
+        for ch in text {
+            if let scalar = ch.unicodeScalars.first, ch.unicodeScalars.count == 1, (0x41...0x5A).contains(scalar.value) {
+                buffer.reset()
+                continue
+            }
+            buffer.record(character: ch)
+        }
         return buffer.text
     }
 

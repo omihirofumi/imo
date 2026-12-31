@@ -40,7 +40,7 @@ public extension ConversionProviding {
 }
 
 public final class KanaKanjiConversionProvider: ConversionProviding {
-    public static let versionString = "Imo Version 0.2.3"
+    public static let versionString = "Imo Version 0.3.0"
     public static let defaultModelFilename = "zenz-v3.1-small.gguf"
     private static let defaultDictionaryBundleName = "AzooKeyKanaKanjiConverter_KanaKanjiConverterModuleWithDefaultDictionary.bundle"
 
@@ -317,7 +317,7 @@ public final class KanaKanjiConversionProvider: ConversionProviding {
             Self.makeComposingText(fromRomaji: romaji),
             rawInput: romaji,
             leftContext: leftContext,
-            allowLeadingASCIIPrefixSplit: true,
+            allowMixedASCIISplit: true,
             updateLastCandidates: true
         )
     }
@@ -338,7 +338,7 @@ public final class KanaKanjiConversionProvider: ConversionProviding {
             Self.makeDirectComposingText(fromKana: hiragana),
             rawInput: rawRomaji,
             leftContext: leftContext,
-            allowLeadingASCIIPrefixSplit: true,
+            allowMixedASCIISplit: true,
             updateLastCandidates: true
         )
     }
@@ -347,7 +347,7 @@ public final class KanaKanjiConversionProvider: ConversionProviding {
         _ composingText: ComposingText,
         rawInput: String,
         leftContext: String,
-        allowLeadingASCIIPrefixSplit: Bool,
+        allowMixedASCIISplit: Bool,
         updateLastCandidates: Bool
     ) -> ConversionResultSet {
         let start = CFAbsoluteTimeGetCurrent()
@@ -477,19 +477,56 @@ public final class KanaKanjiConversionProvider: ConversionProviding {
             }
         }
 
-        var asciiPrefixCandidates: [String] = []
-        if allowLeadingASCIIPrefixSplit,
+        var prioritizedFullMatches: [Candidate] = []
+        var mixedCandidates: [String] = []
+        if allowMixedASCIISplit,
            exactUserWords.isEmpty,
-           let split = Self.splitLeadingASCIIWordAndJapaneseSuffix(hiragana: hiragana, rawInput: rawInput)
+           let segments = Self.splitMixedASCIILetterAndJapaneseSegments(hiragana: hiragana, rawInput: rawInput)
         {
-            let suffixResult = convertComposingText(
-                Self.makeDirectComposingText(fromKana: split.japaneseSuffix),
-                rawInput: split.japaneseSuffix,
-                leftContext: leftContext + split.asciiPrefix,
-                allowLeadingASCIIPrefixSplit: false,
-                updateLastCandidates: false
-            )
-            asciiPrefixCandidates = suffixResult.candidates.map { split.asciiPrefix + $0 }
+            var runningContext = leftContext
+            var segmentOptions: [(isJapanese: Bool, options: [String])] = []
+            segmentOptions.reserveCapacity(segments.count)
+            for segment in segments {
+                switch segment {
+                case .ascii(let literal):
+                    runningContext += literal
+                    segmentOptions.append((isJapanese: false, options: [literal]))
+                case .japanese(let kana):
+                    let subResult = convertComposingText(
+                        Self.makeDirectComposingText(fromKana: kana),
+                        rawInput: kana,
+                        leftContext: runningContext,
+                        allowMixedASCIISplit: false,
+                        updateLastCandidates: false
+                    )
+                    let options = subResult.candidates.isEmpty ? [kana] : subResult.candidates
+                    runningContext += options[0]
+                    segmentOptions.append((isJapanese: true, options: options))
+                }
+            }
+
+            let japaneseIndices = segmentOptions.indices.filter { segmentOptions[$0].isJapanese }
+            if japaneseIndices.count == 1, let jpIndex = japaneseIndices.first {
+                let prefix = segmentOptions[..<jpIndex].map { $0.options[0] }.joined()
+                let suffix = segmentOptions[(jpIndex + 1)...].map { $0.options[0] }.joined()
+                mixedCandidates = segmentOptions[jpIndex].options.map { prefix + $0 + suffix }
+            } else if japaneseIndices.count >= 2 {
+                if segments.map(\.text).joined() == hiragana {
+                    prioritizedFullMatches = fullMatchCandidates.filter {
+                        Self.candidatePreservesASCIISegments($0.text, segments: segments)
+                    }
+                }
+                let baseParts = segmentOptions.map { $0.options[0] }
+                mixedCandidates.append(baseParts.joined())
+                for jpIndex in japaneseIndices {
+                    let alternatives = segmentOptions[jpIndex].options.dropFirst().prefix(3)
+                    for alt in alternatives {
+                        var parts = baseParts
+                        parts[jpIndex] = alt
+                        mixedCandidates.append(parts.joined())
+                    }
+                }
+            }
         }
 
         for word in exactUserWords {
@@ -502,7 +539,11 @@ public final class KanaKanjiConversionProvider: ConversionProviding {
             appendCandidate(candidate.text, object: candidate)
         }
 
-        for rescued in asciiPrefixCandidates {
+        for candidate in prioritizedFullMatches {
+            appendCandidate(candidate.text, object: candidate)
+        }
+
+        for rescued in mixedCandidates {
             appendCandidate(rescued, object: nil)
         }
 
@@ -610,19 +651,22 @@ public final class KanaKanjiConversionProvider: ConversionProviding {
     public static func romajiSubstringsForKanaRanges(romaji: String, kanaLengths: [Int]) -> [String] {
         guard !kanaLengths.isEmpty else { return [] }
         let romajiChars = Array(romaji)
-        let composingText = makeComposingText(fromRomaji: romaji)
+        let mapped = makeMappedComposingText(fromRomaji: romaji)
+        let composingText = mapped.composingText
+        let inputBoundaryToRomajiIndex = mapped.inputBoundaryToRomajiIndex
         let kanaChars = Array(composingText.convertTarget)
         let totalKana = kanaChars.count
         let boundaryMap = composingText.inputIndexToSurfaceIndexMap()
 
         var surfaceToInput: [Int: Int] = [0: 0, totalKana: romajiChars.count]
-        for (inputIdx, surfaceIdx) in boundaryMap where inputIdx <= romajiChars.count {
+        for (inputIdx, surfaceIdx) in boundaryMap where inputIdx >= 0 && inputIdx < inputBoundaryToRomajiIndex.count {
+            let romajiIdx = inputBoundaryToRomajiIndex[inputIdx]
             if surfaceIdx == totalKana {
                 surfaceToInput[surfaceIdx] = romajiChars.count
             } else if let existing = surfaceToInput[surfaceIdx] {
-                surfaceToInput[surfaceIdx] = min(existing, inputIdx)
+                surfaceToInput[surfaceIdx] = min(existing, romajiIdx)
             } else {
-                surfaceToInput[surfaceIdx] = inputIdx
+                surfaceToInput[surfaceIdx] = romajiIdx
             }
         }
 
@@ -647,53 +691,197 @@ public final class KanaKanjiConversionProvider: ConversionProviding {
         return slices
     }
 
-    private static func splitLeadingASCIIWordAndJapaneseSuffix(hiragana: String, rawInput: String) -> (asciiPrefix: String, japaneseSuffix: String)? {
+    private enum MixedPhraseSegment: Equatable {
+        case ascii(String)
+        case japanese(String)
+
+        var text: String {
+            switch self {
+            case .ascii(let value), .japanese(let value):
+                value
+            }
+        }
+    }
+
+    private static func candidatePreservesASCIISegments(_ text: String, segments: [MixedPhraseSegment]) -> Bool {
+        if case .ascii(let first) = segments.first, !text.hasPrefix(first) {
+            return false
+        }
+        if case .ascii(let last) = segments.last, !text.hasSuffix(last) {
+            return false
+        }
+        var searchStart = text.startIndex
+        for segment in segments {
+            guard case .ascii(let literal) = segment else { continue }
+            guard let found = text.range(of: literal, range: searchStart..<text.endIndex) else {
+                return false
+            }
+            searchStart = found.upperBound
+        }
+        return true
+    }
+
+    private static func isPrintableASCII(_ ch: Character) -> Bool {
+        guard ch.unicodeScalars.count == 1, let scalar = ch.unicodeScalars.first else {
+            return false
+        }
+        return (0x21...0x7E).contains(scalar.value)
+    }
+
+    private static func isLowercaseASCII(_ ch: Character) -> Bool {
+        guard ch.unicodeScalars.count == 1, let scalar = ch.unicodeScalars.first else {
+            return false
+        }
+        return (0x61...0x7A).contains(scalar.value)
+    }
+
+    private static func isUppercaseASCII(_ ch: Character) -> Bool {
+        guard ch.unicodeScalars.count == 1, let scalar = ch.unicodeScalars.first else {
+            return false
+        }
+        return (0x41...0x5A).contains(scalar.value)
+    }
+
+    private static func containsASCIILetter(_ text: String) -> Bool {
+        text.unicodeScalars.contains { scalar in
+            (0x41...0x5A).contains(scalar.value) || (0x61...0x7A).contains(scalar.value)
+        }
+    }
+
+    private static func splitMixedASCIILetterAndJapaneseSegments(
+        hiragana: String,
+        rawInput: String
+    ) -> [MixedPhraseSegment]? {
         let hChars = Array(hiragana)
         let rChars = Array(rawInput)
+        var segments: [MixedPhraseSegment] = []
+
+        func appendSegment(_ newSegment: MixedPhraseSegment) {
+            if let last = segments.last {
+                switch (last, newSegment) {
+                case (.ascii(let lhs), .ascii(let rhs)):
+                    segments[segments.count - 1] = .ascii(lhs + rhs)
+                    return
+                case (.japanese(let lhs), .japanese(let rhs)):
+                    segments[segments.count - 1] = .japanese(lhs + rhs)
+                    return
+                default:
+                    break
+                }
+            }
+            segments.append(newSegment)
+        }
+
         var hIdx = 0
         var rIdx = 0
-        var asciiPrefix = ""
-        var hasLowercaseLetter = false
+        var trackingLeadingPrefix = true
 
         while hIdx < hChars.count {
             let ch = hChars[hIdx]
-            if ch.unicodeScalars.count == 1,
-               let scalar = ch.unicodeScalars.first,
-               (0x21...0x7E).contains(scalar.value)
-            {
-                if (0x61...0x7A).contains(scalar.value) {
-                    hasLowercaseLetter = true
+            if isPrintableASCII(ch) {
+                var asciiRun = ""
+                while hIdx < hChars.count {
+                    let current = hChars[hIdx]
+                    if isPrintableASCII(current) {
+                        asciiRun.append(current)
+                        if trackingLeadingPrefix && rIdx < rChars.count && rChars[rIdx] == current {
+                            rIdx += 1
+                        }
+                        hIdx += 1
+                    } else if current == "っ",
+                              hIdx + 1 < hChars.count,
+                              isLowercaseASCII(hChars[hIdx + 1])
+                    {
+                        let next = hChars[hIdx + 1]
+                        if trackingLeadingPrefix && rIdx < rChars.count && rChars[rIdx] == next {
+                            asciiRun.append(rChars[rIdx])
+                            rIdx += 1
+                            hIdx += 1
+                        } else if !trackingLeadingPrefix {
+                            asciiRun.append(next)
+                            hIdx += 1
+                        } else {
+                            break
+                        }
+                    } else {
+                        break
+                    }
                 }
-                asciiPrefix.append(ch)
-                if rIdx < rChars.count && rChars[rIdx] == ch {
-                    rIdx += 1
+                if containsASCIILetter(asciiRun) {
+                    appendSegment(.ascii(asciiRun))
+                } else {
+                    appendSegment(.japanese(asciiRun))
+                    trackingLeadingPrefix = false
                 }
-                hIdx += 1
             } else if ch == "っ",
                       hIdx + 1 < hChars.count,
-                      let nextScalar = hChars[hIdx + 1].unicodeScalars.first,
-                      hChars[hIdx + 1].unicodeScalars.count == 1,
-                      (0x61...0x7A).contains(nextScalar.value),
-                      rIdx < rChars.count,
-                      rChars[rIdx] == hChars[hIdx + 1]
+                      isLowercaseASCII(hChars[hIdx + 1])
             {
                 // roman2kana turns doubled consonants in abbreviations (ssh, http, css) into "っ" + second consonant.
-                asciiPrefix.append(rChars[rIdx])
-                hasLowercaseLetter = true
-                rIdx += 1
-                hIdx += 1
+                let next = hChars[hIdx + 1]
+                var asciiRun = ""
+                if trackingLeadingPrefix && rIdx < rChars.count && rChars[rIdx] == next {
+                    asciiRun.append(rChars[rIdx])
+                    rIdx += 1
+                    hIdx += 1
+                } else if !trackingLeadingPrefix {
+                    asciiRun.append(next)
+                    hIdx += 1
+                } else {
+                    appendSegment(.japanese(String(ch)))
+                    trackingLeadingPrefix = false
+                    hIdx += 1
+                    continue
+                }
+                while hIdx < hChars.count {
+                    let current = hChars[hIdx]
+                    if isPrintableASCII(current) {
+                        asciiRun.append(current)
+                        if trackingLeadingPrefix && rIdx < rChars.count && rChars[rIdx] == current {
+                            rIdx += 1
+                        }
+                        hIdx += 1
+                    } else if current == "っ",
+                              hIdx + 1 < hChars.count,
+                              isLowercaseASCII(hChars[hIdx + 1])
+                    {
+                        let repeated = hChars[hIdx + 1]
+                        if trackingLeadingPrefix && rIdx < rChars.count && rChars[rIdx] == repeated {
+                            asciiRun.append(rChars[rIdx])
+                            rIdx += 1
+                            hIdx += 1
+                        } else if !trackingLeadingPrefix {
+                            asciiRun.append(repeated)
+                            hIdx += 1
+                        } else {
+                            break
+                        }
+                    } else {
+                        break
+                    }
+                }
+                appendSegment(.ascii(asciiRun))
             } else {
-                break
+                appendSegment(.japanese(String(ch)))
+                trackingLeadingPrefix = false
+                hIdx += 1
             }
         }
 
-        guard hasLowercaseLetter, !asciiPrefix.isEmpty, hIdx < hChars.count else {
+        let hasASCII = segments.contains {
+            if case .ascii = $0 { return true }
+            return false
+        }
+        let hasJapanese = segments.contains {
+            if case .japanese(let text) = $0 {
+                return text.unicodeScalars.contains { $0.value >= 0x3000 }
+            }
+            return false
+        }
+        guard hasASCII, hasJapanese else {
             return nil
         }
-        guard let firstRemainderScalar = hChars[hIdx].unicodeScalars.first, firstRemainderScalar.value >= 0x3000 else {
-            return nil
-        }
-        return (asciiPrefix, String(hChars[hIdx...]))
+        return segments
     }
 
     private static func makeDirectComposingText(fromKana hiragana: String) -> ComposingText {
@@ -719,31 +907,61 @@ public final class KanaKanjiConversionProvider: ConversionProviding {
     }
 
     private static func makeComposingText(fromRomaji romaji: String) -> ComposingText {
+        makeMappedComposingText(fromRomaji: romaji).composingText
+    }
+
+    private static func makeMappedComposingText(
+        fromRomaji romaji: String
+    ) -> (composingText: ComposingText, inputBoundaryToRomajiIndex: [Int]) {
+        let romajiChars = Array(romaji)
         var composingText = ComposingText()
         var elements: [ComposingText.InputElement] = []
-        elements.reserveCapacity(romaji.count + 1)
-        for ch in romaji {
+        elements.reserveCapacity(romajiChars.count + 2)
+        var inputBoundaryToRomajiIndex: [Int] = [0]
+        inputBoundaryToRomajiIndex.reserveCapacity(romajiChars.count + 3)
+
+        var lastStyle: InputStyle?
+        func appendElement(_ element: ComposingText.InputElement, romajiBoundary: Int) {
+            // Switching inputStyle starts a new ConvertTargetElement without flushing trailing "n" in roman2kana.
+            if element.inputStyle == .direct && lastStyle == .roman2kana {
+                elements.append(.init(piece: .compositionSeparator, inputStyle: .roman2kana))
+                inputBoundaryToRomajiIndex.append(romajiBoundary - 1)
+            }
+            elements.append(element)
+            inputBoundaryToRomajiIndex.append(romajiBoundary)
+            lastStyle = element.inputStyle
+        }
+
+        for (index, ch) in romajiChars.enumerated() {
+            let nextBoundary = index + 1
             switch ch {
             case "-":
-                elements.append(.init(piece: .character("ー"), inputStyle: .direct))
+                appendElement(.init(piece: .character("ー"), inputStyle: .direct), romajiBoundary: nextBoundary)
             case ",":
-                elements.append(.init(piece: .character("、"), inputStyle: .direct))
+                appendElement(.init(piece: .character("、"), inputStyle: .direct), romajiBoundary: nextBoundary)
             case ".":
-                elements.append(.init(piece: .character("。"), inputStyle: .direct))
+                appendElement(.init(piece: .character("。"), inputStyle: .direct), romajiBoundary: nextBoundary)
             case "?":
-                elements.append(.init(piece: .character("？"), inputStyle: .direct))
+                appendElement(.init(piece: .character("？"), inputStyle: .direct), romajiBoundary: nextBoundary)
             case "!":
-                elements.append(.init(piece: .character("！"), inputStyle: .direct))
+                appendElement(.init(piece: .character("！"), inputStyle: .direct), romajiBoundary: nextBoundary)
             case "'":
-                elements.append(.init(piece: .compositionSeparator, inputStyle: .roman2kana))
+                appendElement(.init(piece: .compositionSeparator, inputStyle: .roman2kana), romajiBoundary: nextBoundary)
             default:
-                elements.append(.init(piece: .character(ch), inputStyle: .roman2kana))
+                if isUppercaseASCII(ch) {
+                    appendElement(.init(piece: .character(ch), inputStyle: .direct), romajiBoundary: nextBoundary)
+                } else {
+                    appendElement(.init(piece: .character(ch), inputStyle: .roman2kana), romajiBoundary: nextBoundary)
+                }
             }
         }
         // Appending compositionSeparator flushes trailing single "n" via roman2kana's built-in rule without doubling "nn".
-        elements.append(.init(piece: .compositionSeparator, inputStyle: .roman2kana))
+        if lastStyle == .roman2kana {
+            elements.append(.init(piece: .compositionSeparator, inputStyle: .roman2kana))
+            inputBoundaryToRomajiIndex.append(romajiChars.count)
+        }
         composingText.insertAtCursorPosition(elements)
-        return composingText
+        return (composingText, inputBoundaryToRomajiIndex)
     }
 
     private static func punctuationOnlyCandidates(for romaji: String, mappedJapanese: String) -> [String] {

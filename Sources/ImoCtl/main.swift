@@ -8,6 +8,7 @@ import InputMethodKit
 
 private let appBundleID = "io.github.omihirofumi.inputmethod.Imo"
 private let inputModeID = "io.github.omihirofumi.inputmethod.Imo.Ascii"
+private let canonicalInstalledAppPath = "/Library/Input Methods/Imo.app"
 private let lsregisterPath = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 private let hitoolboxFrameworkPath = "/System/Library/Frameworks/Carbon.framework/Versions/A/Frameworks/HIToolbox.framework/Versions/A/HIToolbox"
 private let expectedModelSHA256 = "4de930c06bef8c263aa1aa40684af206db4ce1b96375b3b8ed0ea508e0b14f6c"
@@ -169,6 +170,27 @@ private func copySelectableInputSourceIDsInUIOrder() -> [String]? {
     return ids
 }
 
+private func copySecureInputSourceIDs() -> [String]? {
+    // TISCreateSecureKeyboardInputSourceList is exported by HIToolbox but omitted from Swift's Carbon overlay headers.
+    typealias CreateSecureListFn = @convention(c) () -> Unmanaged<CFArray>?
+    guard let fn = loadHIToolboxSymbol("TISCreateSecureKeyboardInputSourceList", as: CreateSecureListFn.self),
+          let array = fn()?.takeRetainedValue()
+    else {
+        return nil
+    }
+    var ids: [String] = []
+    let count = CFArrayGetCount(array)
+    ids.reserveCapacity(count)
+    for index in 0..<count {
+        guard let rawPtr = CFArrayGetValueAtIndex(array, index) else { continue }
+        let source = Unmanaged<TISInputSource>.fromOpaque(rawPtr).takeUnretainedValue()
+        if let id = inputSourceID(of: source) {
+            ids.append(id)
+        }
+    }
+    return ids
+}
+
 func runRegister(appPath: String, selectAfterEnable: Bool) throws {
     MainActor.assumeIsolated {
         _ = NSApplication.shared
@@ -231,7 +253,11 @@ func runRegister(appPath: String, selectAfterEnable: Bool) throws {
     guard modeStatus == noErr else {
         throw CLIError.message("TISEnableInputSourceWithOptions failed for \(inputModeID) with OSStatus \(modeStatus)")
     }
-    print("TISEnableInputSourceWithOptions OK: \(inputModeID) (asciiCapable=\(isInputSourceASCIICapable(modeSource)))")
+    let secureCapable = copySecureInputSourceIDs()?.contains(inputModeID) ?? false
+    print("TISEnableInputSourceWithOptions OK: \(inputModeID) (asciiCapable=\(isInputSourceASCIICapable(modeSource)), secureCapable=\(secureCapable))")
+    if !appURL.path.hasPrefix("/Library/Input Methods/") {
+        print("[WARN] Bundle is outside /Library/Input Methods; macOS Secure Event Input will switch away to ABC on password fields")
+    }
 
     var finalUIOrder: [String]?
     for attempt in 0..<10 {
@@ -277,10 +303,16 @@ func shellOutput(_ executable: String, _ arguments: [String]) -> (status: Int32,
 
 func runDoctor() -> Int32 {
     var hasFailure = false
-    let installedAppURL = FileManager.default.homeDirectoryForCurrentUser
+    let installedAppURL = URL(fileURLWithPath: canonicalInstalledAppPath, isDirectory: true)
+    let legacyUserAppURL = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Input Methods/Imo.app", isDirectory: true)
 
     print("=== Imo Doctor ===")
+
+    if FileManager.default.fileExists(atPath: legacyUserAppURL.path) {
+        print("[FAIL] Legacy user bundle present (must be removed so HIToolbox uses /Library/Input Methods/Imo.app): \(legacyUserAppURL.path)")
+        hasFailure = true
+    }
 
     if FileManager.default.fileExists(atPath: installedAppURL.path) {
         print("[OK] Installed bundle: \(installedAppURL.path)")
@@ -313,16 +345,17 @@ func runDoctor() -> Int32 {
     let inEnabledPrefs = (thirdPartyPrefs.status == 0 && thirdPartyPrefs.output.contains(inputModeID))
         || (hitoolboxPrefs.status == 0 && hitoolboxPrefs.output.contains(inputModeID))
     let inUIOrder = copySelectableInputSourceIDsInUIOrder()?.contains(inputModeID) ?? false
+    let secureCapable = copySecureInputSourceIDs()?.contains(inputModeID) ?? false
 
     if let list = TISCreateInputSourceList(filter, true)?.takeRetainedValue() as? [TISInputSource],
        let source = list.first
     {
         let enabled = isInputSourceEnabled(source)
         let asciiCapable = isInputSourceASCIICapable(source)
-        if enabled && !activeList.isEmpty && inEnabledPrefs && inUIOrder && asciiCapable {
-            print("[OK] TIS input source registered & enabled in menu bar (inEnabledPrefs=true, inUIOrder=true, asciiCapable=true): \(inputModeID)")
+        if enabled && !activeList.isEmpty && inEnabledPrefs && inUIOrder && asciiCapable && secureCapable {
+            print("[OK] TIS input source registered & enabled in menu bar (inEnabledPrefs=true, inUIOrder=true, asciiCapable=true, secureCapable=true): \(inputModeID)")
         } else {
-            print("[FAIL] TIS input source incomplete (enabled=\(enabled), activeList=\(!activeList.isEmpty), inEnabledPrefs=\(inEnabledPrefs), inUIOrder=\(inUIOrder), asciiCapable=\(asciiCapable)): \(inputModeID)")
+            print("[FAIL] TIS input source incomplete (enabled=\(enabled), activeList=\(!activeList.isEmpty), inEnabledPrefs=\(inEnabledPrefs), inUIOrder=\(inUIOrder), asciiCapable=\(asciiCapable), secureCapable=\(secureCapable)): \(inputModeID)")
             hasFailure = true
         }
     } else {
@@ -1181,7 +1214,125 @@ func runE2EVerify() throws {
     }
 
     print("[OK] Rex/Ghostty PTY E2E: placeholder suppresses Ctrl+J newline, N+1 deletes, queued key replay, 1-9 select, Esc restore, untrusted guard, standalone '.'")
+    try verifyUppercaseAndHelixSuffixE2E(provider: provider)
     try verifyUserDictionaryE2E()
+}
+
+@MainActor
+private func verifyUppercaseAndHelixSuffixE2E(provider: KanaKanjiConversionProvider) throws {
+    let textView = NSTextView(frame: NSRect(x: 0, y: 0, width: 400, height: 100))
+    var secureActive = false
+    let cocoaEngine = InputSessionEngine(
+        conversionProvider: provider,
+        queryClient: { buffer in
+            let sel = textView.selectedRange()
+            let len = min(sel.location, buffer.utf16Count + 40)
+            let range = NSRange(location: sel.location - len, length: len)
+            let preceding = (textView.string as NSString).substring(with: range)
+            return ClientQueryContext(
+                bundleIdentifier: "com.apple.TextEdit",
+                selectedRangeLocation: sel.location,
+                selectedRangeLength: sel.length,
+                precedingText: preceding,
+                leftContext: ""
+            )
+        },
+        isAccessibilityTrusted: { true },
+        isSecureInputActive: { secureActive }
+    )
+
+    func applyCocoa(_ effects: [EngineEffect]) {
+        for effect in effects {
+            switch effect {
+            case .setMarkedText(let text, let replacement):
+                let range = replacement.map { NSRange(location: $0.location, length: $0.length) }
+                    ?? NSRange(location: NSNotFound, length: NSNotFound)
+                textView.setMarkedText(text, selectedRange: NSRange(location: text.utf16.count, length: 0), replacementRange: range)
+            case .insertText(let text):
+                textView.insertText(text, replacementRange: NSRange(location: NSNotFound, length: NSNotFound))
+            default:
+                break
+            }
+        }
+    }
+
+    func typeCocoa(_ text: String) {
+        for ch in text {
+            let out = cocoaEngine.handle(.character(ch, modifiers: ch.isUppercase ? [.shift] : []))
+            applyCocoa(out.effects)
+            if !out.handled {
+                textView.insertText(String(ch), replacementRange: NSRange(location: NSNotFound, length: NSNotFound))
+            }
+        }
+    }
+
+    typeCocoa("PRwo")
+    applyCocoa(cocoaEngine.handle(.controlJ).effects)
+    applyCocoa(cocoaEngine.handle(.returnKey).effects)
+    guard textView.string == "PRを" else {
+        throw CLIError.message("Uppercase E2E failed for 'PRwo': expected 'PRを', got '\(textView.string)'")
+    }
+
+    typeCocoa("aioeJ")
+    _ = cocoaEngine.handle(.backspace)
+    textView.deleteBackward(nil)
+    applyCocoa(cocoaEngine.handle(.controlJ).effects)
+    guard textView.string.hasSuffix("あいおえ") || cocoaEngine.buffer.isEmpty else {
+        throw CLIError.message("Uppercase backspace E2E failed for 'aioeJ' -> BS -> 'aioe': got '\(textView.string)'")
+    }
+    guard case .composing(let aioeSession) = cocoaEngine.state, aioeSession.originalRomaji == "aioe" else {
+        throw CLIError.message("Expected composing session for 'aioe' after deleting 'J'")
+    }
+    applyCocoa(cocoaEngine.handle(.returnKey).effects)
+
+    secureActive = true
+    for ch in "secret" {
+        let out = cocoaEngine.handle(.character(ch, modifiers: []))
+        guard !out.handled else {
+            throw CLIError.message("Secure input must pass through '\(ch)'")
+        }
+    }
+    let secureTrigger = cocoaEngine.handle(.controlJ)
+    guard !secureTrigger.handled, cocoaEngine.buffer.isEmpty, cocoaEngine.state == .passthrough else {
+        throw CLIError.message("Secure input must not record password text or trigger conversion")
+    }
+    secureActive = false
+
+    let client = SimulatedRexClient(mode: .rexHandleEvent, frame: NSRect(x: 0, y: 0, width: 400, height: 100))
+    let helixEngine = InputSessionEngine(
+        conversionProvider: provider,
+        queryClient: { _ in
+            ClientQueryContext(
+                bundleIdentifier: SimulatedRexClient.Mode.rexHandleEvent.bundleIdentifier,
+                selectedRangeLocation: nil,
+                selectedRangeLength: 0,
+                precedingText: client.remoteLine,
+                leftContext: ""
+            )
+        },
+        isAccessibilityTrusted: { true }
+    )
+    var postedDeleteCount = 0
+    _ = helixEngine.handle(.character("i", modifiers: []))
+    for ch in "aieo" {
+        client.beginEvent()
+        let out = helixEngine.handle(.character(ch, modifiers: []))
+        client.finishEvent(handled: out.handled, fallbackText: String(ch))
+    }
+    let helixTrigger = helixEngine.handle(.controlJ)
+    for effect in helixTrigger.effects {
+        if case .postTerminalDeletes(let count, let romaji) = effect {
+            postedDeleteCount = count
+            guard romaji == "aieo" else {
+                throw CLIError.message("Helix suffix E2E expected trimmed romaji 'aieo', got '\(romaji)'")
+            }
+        }
+    }
+    guard postedDeleteCount == 5 else {
+        throw CLIError.message("Helix suffix E2E expected 5 posted deletes (4 + placeholder), got \(postedDeleteCount)")
+    }
+    _ = helixEngine.handle(.cancelComposition)
+    print("[OK] Uppercase, Secure Input & Helix suffix E2E: PRwo->PRを, aioeJ+BS->aioe, secure passthrough, iaieo->4 deletes")
 }
 
 func main() -> Int32 {

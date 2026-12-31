@@ -15,7 +15,9 @@ cleanup() {
   "${LSREGISTER}" -u "${APP_STAGE}/Imo.app" 2>/dev/null || true
   "${LSREGISTER}" -u "${RELEASE_STAGE}/Imo.app" 2>/dev/null || true
   rm -rf "${APP_STAGE}" "${RELEASE_STAGE}"
-  if [[ -d "${HOME}/Library/Input Methods/Imo.app" ]]; then
+  if [[ -d "/Library/Input Methods/Imo.app" ]]; then
+    "${LSREGISTER}" -f "/Library/Input Methods/Imo.app" 2>/dev/null || true
+  elif [[ -d "${HOME}/Library/Input Methods/Imo.app" ]]; then
     "${LSREGISTER}" -f "${HOME}/Library/Input Methods/Imo.app" 2>/dev/null || true
   fi
 }

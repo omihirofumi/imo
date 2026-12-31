@@ -46,10 +46,22 @@ public struct ClientStrategy: Sendable {
         }
 
         if isKnownTerminal(bundleIdentifier: bundleIdentifier) {
+            if let precedingText,
+               !precedingText.isEmpty,
+               let matched = longestMatchingSuffix(of: buffer.text, in: precedingText)
+            {
+                return .terminalBackspace(deleteCount: matched.unicodeScalars.count, romaji: matched)
+            }
             return .terminalBackspace(deleteCount: buffer.scalarCount, romaji: buffer.text)
         }
 
         guard let selectedRangeLocation else {
+            if let precedingText,
+               !precedingText.isEmpty,
+               let matched = longestMatchingSuffix(of: buffer.text, in: precedingText)
+            {
+                return .terminalBackspace(deleteCount: matched.unicodeScalars.count, romaji: matched)
+            }
             return .terminalBackspace(deleteCount: buffer.scalarCount, romaji: buffer.text)
         }
 
@@ -61,23 +73,38 @@ public struct ClientStrategy: Sendable {
             return .abortStaleBuffer
         }
 
-        let romaji = buffer.text
-        var candidateStart = romaji.startIndex
-        while candidateStart < romaji.endIndex {
-            let suffix = String(romaji[candidateStart...])
+        if let suffix = longestMatchingSuffix(
+            of: buffer.text,
+            in: precedingText,
+            maxUTF16Length: selectedRangeLocation
+        ) {
             let suffixUTF16Count = suffix.utf16.count
-            if suffixUTF16Count <= selectedRangeLocation && precedingText.hasSuffix(suffix) {
-                return .nativeReplacement(
-                    range: TextReplacementRange(
-                        location: selectedRangeLocation - suffixUTF16Count,
-                        length: suffixUTF16Count
-                    ),
-                    matchedRomaji: suffix
-                )
-            }
-            candidateStart = romaji.index(after: candidateStart)
+            return .nativeReplacement(
+                range: TextReplacementRange(
+                    location: selectedRangeLocation - suffixUTF16Count,
+                    length: suffixUTF16Count
+                ),
+                matchedRomaji: suffix
+            )
         }
 
         return .abortStaleBuffer
+    }
+
+    private static func longestMatchingSuffix(
+        of romaji: String,
+        in precedingText: String,
+        maxUTF16Length: Int? = nil
+    ) -> String? {
+        var candidateStart = romaji.startIndex
+        while candidateStart < romaji.endIndex {
+            let suffix = String(romaji[candidateStart...])
+            let withinLimit = maxUTF16Length.map { suffix.utf16.count <= $0 } ?? true
+            if withinLimit && precedingText.hasSuffix(suffix) {
+                return suffix
+            }
+            candidateStart = romaji.index(after: candidateStart)
+        }
+        return nil
     }
 }

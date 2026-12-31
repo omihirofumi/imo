@@ -1068,4 +1068,164 @@ struct InputSessionEngineTests {
         let modeRepertoire = try #require(asciiMode["tsInputModeCharacterRepertoireKey"] as? [String])
         #expect(modeRepertoire.contains("Latn"))
     }
+
+    @Test("Secure Event Input passes through keys, ignores Ctrl+J, and clears active sessions")
+    func secureEventInputPassthroughAndCleanup() {
+        let stub = StubConversionProvider()
+        stub.stubbedResults["abc"] = ["あ", "abc"]
+        var secure = true
+        let engine = InputSessionEngine(
+            conversionProvider: stub,
+            queryClient: { buffer in
+                ClientQueryContext(
+                    bundleIdentifier: "com.apple.TextEdit",
+                    selectedRangeLocation: buffer.utf16Count,
+                    selectedRangeLength: 0,
+                    precedingText: buffer.text,
+                    leftContext: ""
+                )
+            },
+            isAccessibilityTrusted: { true },
+            isSecureInputActive: { secure }
+        )
+
+        for ch in "secret" {
+            let out = engine.handle(.character(ch, modifiers: []))
+            #expect(!out.handled)
+            #expect(out.effects.isEmpty)
+        }
+        #expect(engine.buffer.isEmpty)
+        let blockedTrigger = engine.handle(.controlJ)
+        #expect(!blockedTrigger.handled)
+        #expect(engine.state == .passthrough)
+
+        secure = false
+        for ch in "abc" {
+            _ = engine.handle(.character(ch, modifiers: []))
+        }
+        _ = engine.handle(.controlJ)
+        guard case .composing = engine.state else {
+            Issue.record("Expected composing state before secure input toggles on")
+            return
+        }
+
+        secure = true
+        let cancelOnSecure = engine.handle(.character("p", modifiers: []))
+        #expect(!cancelOnSecure.handled)
+        #expect(cancelOnSecure.effects == [
+            .setMarkedText(text: "", replacementRange: nil),
+            .stopConversion,
+            .hideCandidates,
+        ])
+        #expect(engine.state == .passthrough)
+        #expect(engine.buffer.isEmpty)
+
+        // Commit lifecycle event still runs even while secure input is active.
+        secure = false
+        for ch in "abc" {
+            _ = engine.handle(.character(ch, modifiers: []))
+        }
+        _ = engine.handle(.controlJ)
+        secure = true
+        let commitDuringSecure = engine.handle(.commitComposition)
+        #expect(!commitDuringSecure.handled)
+        #expect(commitDuringSecure.effects.contains(.insertText("あ")))
+        #expect(engine.state == .passthrough)
+    }
+
+    @Test("Uppercase ASCII stays in buffer for backspace rescue and Esc correction")
+    func uppercaseBufferRescueAndEscCorrection() {
+        let stub = StubConversionProvider()
+        stub.stubbedResults["aioe"] = ["あいおえ", "aioe"]
+        stub.stubbedResults["aiueO"] = ["あいうえO", "aiueO"]
+        stub.stubbedResults["aiueo"] = ["あいうえお", "aiueo"]
+
+        var doc = ""
+        let engine = InputSessionEngine(
+            conversionProvider: stub,
+            queryClient: { _ in
+                ClientQueryContext(
+                    bundleIdentifier: "com.apple.TextEdit",
+                    selectedRangeLocation: doc.utf16.count,
+                    selectedRangeLength: 0,
+                    precedingText: doc,
+                    leftContext: ""
+                )
+            },
+            isAccessibilityTrusted: { true }
+        )
+
+        for ch in "aioeJ" {
+            _ = engine.handle(.character(ch, modifiers: ch.isUppercase ? [.shift] : []))
+            doc.append(ch)
+        }
+        _ = engine.handle(.backspace)
+        doc.removeLast()
+        let convertedAioe = engine.handle(.controlJ)
+        #expect(convertedAioe.handled)
+        #expect(convertedAioe.effects.contains(.setMarkedText(text: "あいおえ", replacementRange: TextReplacementRange(location: 0, length: 4))))
+        _ = engine.handle(.returnKey)
+        doc = ""
+
+        for ch in "aiueO" {
+            _ = engine.handle(.character(ch, modifiers: ch.isUppercase ? [.shift] : []))
+            doc.append(ch)
+        }
+        _ = engine.handle(.controlJ)
+        let esc = engine.handle(.escape)
+        #expect(esc.effects.contains(.insertText("aiueO")))
+        #expect(engine.buffer.text == "aiueO")
+
+        _ = engine.handle(.backspace)
+        doc.removeLast()
+        _ = engine.handle(.character("o", modifiers: []))
+        doc.append("o")
+        let fixed = engine.handle(.controlJ)
+        #expect(fixed.handled)
+        #expect(fixed.effects.contains(.setMarkedText(text: "あいうえお", replacementRange: TextReplacementRange(location: 0, length: 5))))
+    }
+
+    @Test("Registration recursive Ctrl+J keeps uppercase prefixes literal")
+    func registrationRecursiveConversionResetsOnUppercase() {
+        let stub = StubConversionProvider()
+        stub.stubbedResults["tako"] = ["たこ"]
+        stub.stubbedHiragana["tako"] = "たこ"
+        stub.stubbedResults["sakusei"] = ["作成"]
+        stub.stubbedResults["rikuesuto"] = ["リクエスト"]
+
+        let engine = InputSessionEngine(
+            conversionProvider: stub,
+            queryClient: { buffer in
+                ClientQueryContext(
+                    bundleIdentifier: "com.apple.TextEdit",
+                    selectedRangeLocation: buffer.utf16Count,
+                    selectedRangeLength: 0,
+                    precedingText: buffer.text,
+                    leftContext: ""
+                )
+            },
+            isAccessibilityTrusted: { true }
+        )
+
+        for ch in "tako" {
+            _ = engine.handle(.character(ch, modifiers: []))
+        }
+        _ = engine.handle(.controlJ)
+        _ = engine.handle(.controlR)
+        for ch in "PRsakusei" {
+            _ = engine.handle(.character(ch, modifiers: ch.isUppercase ? [.shift] : []))
+        }
+        let sub1 = engine.handle(.controlJ)
+        #expect(sub1.effects.contains(.setMarkedText(text: "▼たこ【PR作成】", replacementRange: nil)))
+        _ = engine.handle(.returnKey)
+        _ = engine.handle(.escape)
+
+        _ = engine.handle(.controlR)
+        for ch in "Pull rikuesuto" {
+            let event: ImoEvent = ch == " " ? .space(shift: false) : .character(ch, modifiers: ch.isUppercase ? [.shift] : [])
+            _ = engine.handle(event)
+        }
+        let sub2 = engine.handle(.controlJ)
+        #expect(sub2.effects.contains(.setMarkedText(text: "▼たこ【Pull リクエスト】", replacementRange: nil)))
+    }
 }
