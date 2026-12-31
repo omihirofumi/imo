@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import Carbon
+import CryptoKit
 import Darwin
 import Foundation
 import ImoCore
@@ -9,6 +10,8 @@ import InputMethodKit
 private let appBundleID = "io.github.omihirofumi.inputmethod.Imo"
 private let inputModeID = "io.github.omihirofumi.inputmethod.Imo.Ascii"
 private let canonicalInstalledAppPath = "/Library/Input Methods/Imo.app"
+private let installedSourceFingerprintPath = "/Library/Application Support/Imo/installed-source.sha256"
+private let defaultCodeSigningIdentity = "Imo Local Code Signing"
 private let lsregisterPath = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 private let hitoolboxFrameworkPath = "/System/Library/Frameworks/Carbon.framework/Versions/A/Frameworks/HIToolbox.framework/Versions/A/HIToolbox"
 private let expectedModelSHA256 = "4de930c06bef8c263aa1aa40684af206db4ce1b96375b3b8ed0ea508e0b14f6c"
@@ -82,6 +85,31 @@ func runGenerateIcon(outputPath: String) throws {
     )
     try tiffData.write(to: outputURL)
     print("Generated template icon at \(outputPath)")
+}
+
+private func removeLegacyUserBundles(keeping canonicalURL: URL) -> Bool {
+    guard canonicalURL.standardizedFileURL.path == canonicalInstalledAppPath else {
+        return false
+    }
+    let homeURL = FileManager.default.homeDirectoryForCurrentUser
+    let legacyURLs = [
+        homeURL.appendingPathComponent("Library/Input Methods/Imo.app", isDirectory: true),
+        homeURL.appendingPathComponent("Applications/Home Manager Apps/Imo.app", isDirectory: true),
+    ]
+    var removed = false
+    for legacyURL in legacyURLs where FileManager.default.fileExists(atPath: legacyURL.path) {
+        _ = shellOutput(lsregisterPath, ["-u", legacyURL.path])
+        try? FileManager.default.removeItem(at: legacyURL)
+        if !FileManager.default.fileExists(atPath: legacyURL.path) {
+            print("Removed legacy bundle: \(legacyURL.path)")
+            removed = true
+        }
+    }
+    return removed
+}
+
+private func restartTextInputMenuAgent() {
+    _ = shellOutput("/usr/bin/killall", ["TextInputMenuAgent"])
 }
 
 private func cleanupDuplicateLaunchServicesRegistrations(keeping canonicalURL: URL) {
@@ -200,6 +228,7 @@ func runRegister(appPath: String, selectAfterEnable: Bool) throws {
         throw CLIError.message("App bundle not found: \(appURL.path)")
     }
 
+    _ = removeLegacyUserBundles(keeping: appURL)
     cleanupDuplicateLaunchServicesRegistrations(keeping: appURL)
     touchBundleForTISCacheInvalidation(appURL)
 
@@ -281,6 +310,9 @@ func runRegister(appPath: String, selectAfterEnable: Bool) throws {
         print("TISSelectInputSource OK: \(inputModeID)")
         RunLoop.current.run(until: Date().addingTimeInterval(0.3))
     }
+
+    restartTextInputMenuAgent()
+    RunLoop.current.run(until: Date().addingTimeInterval(0.3))
 }
 
 func shellOutput(_ executable: String, _ arguments: [String]) -> (status: Int32, output: String) {
@@ -339,20 +371,23 @@ func runDoctor() -> Int32 {
     }
 
     let filter = [kTISPropertyInputSourceID as String: inputModeID] as CFDictionary
+    let installedList = TISCreateInputSourceList(filter, true)?.takeRetainedValue() as? [TISInputSource] ?? []
     let activeList = TISCreateInputSourceList(filter, false)?.takeRetainedValue() as? [TISInputSource] ?? []
     let thirdPartyPrefs = shellOutput("/usr/bin/defaults", ["read", "com.apple.inputsources", "AppleEnabledThirdPartyInputSources"])
     let hitoolboxPrefs = shellOutput("/usr/bin/defaults", ["read", "com.apple.HIToolbox", "AppleEnabledInputSources"])
     let inEnabledPrefs = (thirdPartyPrefs.status == 0 && thirdPartyPrefs.output.contains(inputModeID))
         || (hitoolboxPrefs.status == 0 && hitoolboxPrefs.output.contains(inputModeID))
-    let inUIOrder = copySelectableInputSourceIDsInUIOrder()?.contains(inputModeID) ?? false
+    let uiOrderCount = copySelectableInputSourceIDsInUIOrder()?.filter { $0 == inputModeID }.count ?? 0
+    let inUIOrder = uiOrderCount > 0
     let secureCapable = copySecureInputSourceIDs()?.contains(inputModeID) ?? false
 
-    if let list = TISCreateInputSourceList(filter, true)?.takeRetainedValue() as? [TISInputSource],
-       let source = list.first
-    {
+    if installedList.count > 1 || activeList.count > 1 || uiOrderCount > 1 {
+        print("[FAIL] Duplicate TIS input sources detected (installed=\(installedList.count), active=\(activeList.count), uiOrder=\(uiOrderCount)): \(inputModeID)")
+        hasFailure = true
+    } else if let source = installedList.first {
         let enabled = isInputSourceEnabled(source)
         let asciiCapable = isInputSourceASCIICapable(source)
-        if enabled && !activeList.isEmpty && inEnabledPrefs && inUIOrder && asciiCapable && secureCapable {
+        if installedList.count == 1 && activeList.count == 1 && uiOrderCount == 1 && enabled && inEnabledPrefs && inUIOrder && asciiCapable && secureCapable {
             print("[OK] TIS input source registered & enabled in menu bar (inEnabledPrefs=true, inUIOrder=true, asciiCapable=true, secureCapable=true): \(inputModeID)")
         } else {
             print("[FAIL] TIS input source incomplete (enabled=\(enabled), activeList=\(!activeList.isEmpty), inEnabledPrefs=\(inEnabledPrefs), inUIOrder=\(inUIOrder), asciiCapable=\(asciiCapable), secureCapable=\(secureCapable)): \(inputModeID)")
@@ -364,7 +399,8 @@ func runDoctor() -> Int32 {
     }
 
     if let modelURL = KanaKanjiConversionProvider.defaultZenzaiModelURL() {
-        let size = (try? FileManager.default.attributesOfItem(atPath: modelURL.path)[.size] as? NSNumber)?.int64Value ?? 0
+        let resolvedModelURL = modelURL.resolvingSymlinksInPath()
+        let size = (try? FileManager.default.attributesOfItem(atPath: resolvedModelURL.path)[.size] as? NSNumber)?.int64Value ?? 0
         let shaResult = shellOutput("/usr/bin/shasum", ["-a", "256", modelURL.path])
         let actualSHA = shaResult.output.split(separator: " ").first.map(String.init) ?? ""
         if actualSHA == expectedModelSHA256 {
@@ -1378,10 +1414,361 @@ private func verifyUppercaseAndHelixSuffixE2E(provider: KanaKanjiConversionProvi
     print("[OK] Uppercase, Secure Input & Helix suffix E2E: PRwo->PRを, aioeJ+BS->aioe, secure passthrough, deferred iaiue->あいうえ (4 deletes)")
 }
 
+private struct TargetUserContext {
+    let name: String
+    let uid: uid_t
+    let gid: gid_t
+    let home: String
+    let guiActive: Bool
+}
+
+private func resolveSelfExecutablePath() -> String {
+    var size: UInt32 = 0
+    _ = _NSGetExecutablePath(nil, &size)
+    if size > 0 {
+        var buffer = [CChar](repeating: 0, count: Int(size))
+        if _NSGetExecutablePath(&buffer, &size) == 0 {
+            let bytes = buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
+            if let path = String(bytes: bytes, encoding: .utf8), !path.isEmpty {
+                return URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
+            }
+        }
+    }
+    return URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath().standardizedFileURL.path
+}
+
+private func isDryRunRequested(explicitDryRun: Bool) -> Bool {
+    if explicitDryRun {
+        return true
+    }
+    if let env = ProcessInfo.processInfo.environment["DRY_RUN"], !env.isEmpty, env != "0" {
+        return true
+    }
+    var pid = getppid()
+    for _ in 0..<4 {
+        guard pid > 1 else { break }
+        let argsResult = shellOutput("/bin/ps", ["-p", "\(pid)", "-ww", "-o", "args="])
+        if argsResult.status == 0 && argsResult.output.contains("--dry-run") {
+            return true
+        }
+        let ppidResult = shellOutput("/bin/ps", ["-p", "\(pid)", "-o", "ppid="])
+        guard ppidResult.status == 0,
+              let nextPID = Int32(ppidResult.output.trimmingCharacters(in: .whitespacesAndNewlines)),
+              nextPID != pid
+        else {
+            break
+        }
+        pid = nextPID
+    }
+    return false
+}
+
+private func resolveTargetUser(explicitUser: String?) throws -> TargetUserContext {
+    let username: String
+    if let explicitUser, !explicitUser.isEmpty {
+        username = explicitUser
+    } else if geteuid() == 0 {
+        if let sudoUser = ProcessInfo.processInfo.environment["SUDO_USER"], !sudoUser.isEmpty, sudoUser != "root" {
+            username = sudoUser
+        } else {
+            var st = stat()
+            if stat("/dev/console", &st) == 0,
+               st.st_uid != 0,
+               let consolePW = getpwuid(st.st_uid)
+            {
+                username = String(cString: consolePW.pointee.pw_name)
+            } else {
+                username = "root"
+            }
+        }
+    } else {
+        username = NSUserName()
+    }
+
+    guard let pw = getpwnam(username) else {
+        throw CLIError.message("Unknown user: \(username)")
+    }
+    let name = String(cString: pw.pointee.pw_name)
+    let uid = pw.pointee.pw_uid
+    let gid = pw.pointee.pw_gid
+    let home = String(cString: pw.pointee.pw_dir)
+    let guiActive = uid != 0 && shellOutput("/bin/launchctl", ["print", "gui/\(uid)"]).status == 0
+    return TargetUserContext(name: name, uid: uid, gid: gid, home: home, guiActive: guiActive)
+}
+
+private func runAsUser(_ user: TargetUserContext, _ executable: String, _ arguments: [String]) -> (status: Int32, output: String) {
+    if geteuid() == user.uid {
+        return shellOutput(executable, arguments)
+    }
+    if user.guiActive {
+        return shellOutput(
+            "/bin/launchctl",
+            ["asuser", "\(user.uid)", "/usr/bin/sudo", "-u", user.name, "--set-home", executable] + arguments
+        )
+    }
+    return shellOutput("/usr/bin/sudo", ["-u", user.name, "--set-home", executable] + arguments)
+}
+
+private func computeBundleSourceFingerprint(at appURL: URL) throws -> String {
+    let infoPlistURL = appURL.appendingPathComponent("Contents/Info.plist")
+    let executableURL = appURL.appendingPathComponent("Contents/MacOS/Imo")
+    guard let infoData = try? Data(contentsOf: infoPlistURL) else {
+        throw CLIError.message("Cannot read Info.plist at \(infoPlistURL.path)")
+    }
+    guard let binData = try? Data(contentsOf: executableURL) else {
+        throw CLIError.message("Cannot read Imo executable at \(executableURL.path)")
+    }
+    var hasher = SHA256()
+    hasher.update(data: infoData)
+    hasher.update(data: Data([0]))
+    hasher.update(data: binData)
+    let digest = hasher.finalize()
+    return digest.map { String(format: "%02x", $0) }.joined()
+}
+
+private func extractCDHash(from codesignOutput: String) -> String {
+    for line in codesignOutput.split(whereSeparator: \.isNewline) {
+        if let range = line.range(of: "CDHash=") {
+            return String(line[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+    }
+    return ""
+}
+
+private func runRegisterForUser(
+    _ user: TargetUserContext,
+    selfExecPath: String,
+    appPath: String,
+    selectAfterEnable: Bool
+) throws {
+    if geteuid() == user.uid {
+        try runRegister(appPath: appPath, selectAfterEnable: selectAfterEnable)
+        return
+    }
+    var args = ["register", appPath]
+    if selectAfterEnable {
+        args.append("--select")
+    }
+    let result = runAsUser(user, selfExecPath, args)
+    if !result.output.isEmpty {
+        print(result.output)
+    }
+    guard result.status == 0 else {
+        throw CLIError.message("ImoCtl register failed with status \(result.status)")
+    }
+}
+
+func runInstall(
+    sourceAppPath: String,
+    explicitUser: String?,
+    selectAfterEnable: Bool,
+    explicitDryRun: Bool
+) throws {
+    let sourceAppURL = URL(fileURLWithPath: (sourceAppPath as NSString).expandingTildeInPath).standardizedFileURL
+    let sourceFingerprint = try computeBundleSourceFingerprint(at: sourceAppURL)
+
+    if isDryRunRequested(explicitDryRun: explicitDryRun) {
+        print("[DRY-RUN] Would install \(sourceAppURL.path) to \(canonicalInstalledAppPath)")
+        return
+    }
+
+    let user = try resolveTargetUser(explicitUser: explicitUser)
+    let selfExecPath = resolveSelfExecutablePath()
+    let destDirPath = "/Library/Input Methods"
+    let fm = FileManager.default
+
+    if geteuid() != 0 && !fm.isWritableFile(atPath: destDirPath) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
+        var sudoArgs = [selfExecPath, "install", sourceAppURL.path, "--user", user.name]
+        if selectAfterEnable {
+            sudoArgs.append("--select")
+        }
+        process.arguments = sudoArgs
+        process.standardInput = FileHandle.standardInput
+        process.standardOutput = FileHandle.standardOutput
+        process.standardError = FileHandle.standardError
+        try process.run()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else {
+            throw CLIError.message("Elevated install failed with status \(process.terminationStatus)")
+        }
+        return
+    }
+
+    let legacyUserAppPath = "\(user.home)/Library/Input Methods/Imo.app"
+    let legacyHmAppPath = "\(user.home)/Applications/Home Manager Apps/Imo.app"
+    var legacyOldSignInfo = ""
+    if !fm.fileExists(atPath: canonicalInstalledAppPath) && fm.fileExists(atPath: legacyUserAppPath) {
+        legacyOldSignInfo = shellOutput("/usr/bin/codesign", ["-dvvv", legacyUserAppPath]).output
+    }
+
+    var cleanedLegacy = false
+    for legacyPath in [legacyUserAppPath, legacyHmAppPath] where fm.fileExists(atPath: legacyPath) {
+        _ = runAsUser(user, lsregisterPath, ["-u", legacyPath])
+        _ = shellOutput(lsregisterPath, ["-u", legacyPath])
+        try? fm.removeItem(atPath: legacyPath)
+        if !fm.fileExists(atPath: legacyPath) {
+            print("Removed legacy bundle: \(legacyPath)")
+            cleanedLegacy = true
+        }
+    }
+
+    for staleMarker in [
+        "\(user.home)/Library/Application Support/Imo/.imo.src",
+        "\(user.home)/Library/Application Support/Imo/.imo-registered.src",
+    ] where fm.fileExists(atPath: staleMarker) {
+        try? fm.removeItem(atPath: staleMarker)
+    }
+
+    let existingFingerprint = (try? String(contentsOfFile: installedSourceFingerprintPath, encoding: .utf8))?
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+    if !cleanedLegacy
+        && fm.fileExists(atPath: canonicalInstalledAppPath)
+        && existingFingerprint == sourceFingerprint
+    {
+        if user.uid != 0 && (user.guiActive || geteuid() == user.uid) {
+            let doctor = runAsUser(user, selfExecPath, ["doctor"])
+            if doctor.status == 0 {
+                print("Imo.app is already up to date at \(canonicalInstalledAppPath)")
+                return
+            }
+            _ = runAsUser(user, "/usr/bin/open", ["-g", canonicalInstalledAppPath])
+            Thread.sleep(forTimeInterval: 0.5)
+            try runRegisterForUser(
+                user,
+                selfExecPath: selfExecPath,
+                appPath: canonicalInstalledAppPath,
+                selectAfterEnable: selectAfterEnable
+            )
+            return
+        }
+        print("Imo.app is already up to date at \(canonicalInstalledAppPath)")
+        return
+    }
+
+    let oldSignInfo = fm.fileExists(atPath: canonicalInstalledAppPath)
+        ? shellOutput("/usr/bin/codesign", ["-dvvv", canonicalInstalledAppPath]).output
+        : legacyOldSignInfo
+    let oldCDHash = extractCDHash(from: oldSignInfo)
+
+    let stageDirPath = "/tmp/imo-install-staging-\(getpid())-\(UUID().uuidString.prefix(8))"
+    let stageAppPath = "\(stageDirPath)/Imo.app"
+    try fm.createDirectory(
+        atPath: stageDirPath,
+        withIntermediateDirectories: true,
+        attributes: [.posixPermissions: 0o755]
+    )
+    defer {
+        _ = runAsUser(user, lsregisterPath, ["-u", stageAppPath])
+        _ = shellOutput(lsregisterPath, ["-u", stageAppPath])
+        try? fm.removeItem(atPath: stageDirPath)
+    }
+
+    let copyToStage = shellOutput("/bin/cp", ["-R", sourceAppURL.path, stageAppPath])
+    guard copyToStage.status == 0 else {
+        throw CLIError.message("Failed to stage Imo.app: \(copyToStage.output)")
+    }
+    if geteuid() == 0 && user.uid != 0 {
+        let chownStage = shellOutput("/usr/sbin/chown", ["-R", "\(user.uid):\(user.gid)", stageDirPath])
+        guard chownStage.status == 0 else {
+            throw CLIError.message("Failed to chown staging directory: \(chownStage.output)")
+        }
+    }
+    let chmodStage = shellOutput("/bin/chmod", ["-R", "u+w", stageAppPath])
+    guard chmodStage.status == 0 else {
+        throw CLIError.message("Failed to make staged Imo.app writable: \(chmodStage.output)")
+    }
+
+    let identityCheck = runAsUser(user, "/usr/bin/security", ["find-identity", "-v", "-p", "codesigning"])
+    let signIdentity = identityCheck.output.contains(defaultCodeSigningIdentity) ? defaultCodeSigningIdentity : "-"
+
+    let frameworksDir = URL(fileURLWithPath: "\(stageAppPath)/Contents/Frameworks", isDirectory: true)
+    if let frameworks = try? fm.contentsOfDirectory(at: frameworksDir, includingPropertiesForKeys: nil) {
+        for framework in frameworks where framework.pathExtension == "framework" {
+            let signFramework = runAsUser(user, "/usr/bin/codesign", ["--force", "--sign", signIdentity, framework.path])
+            guard signFramework.status == 0 else {
+                throw CLIError.message("Failed to sign framework \(framework.lastPathComponent): \(signFramework.output)")
+            }
+        }
+    }
+    let signApp = runAsUser(
+        user,
+        "/usr/bin/codesign",
+        ["--force", "--deep", "--sign", signIdentity, "--identifier", appBundleID, stageAppPath]
+    )
+    guard signApp.status == 0 else {
+        throw CLIError.message("Failed to sign Imo.app: \(signApp.output)")
+    }
+    let verifyStage = shellOutput("/usr/bin/codesign", ["--verify", "--deep", "--strict", stageAppPath])
+    guard verifyStage.status == 0 else {
+        throw CLIError.message("Staged Imo.app signature verification failed: \(verifyStage.output)")
+    }
+
+    _ = shellOutput("/usr/bin/pkill", ["-x", "Imo"])
+    let stateDirPath = URL(fileURLWithPath: installedSourceFingerprintPath).deletingLastPathComponent().path
+    try fm.createDirectory(atPath: destDirPath, withIntermediateDirectories: true)
+    try fm.createDirectory(atPath: stateDirPath, withIntermediateDirectories: true)
+    if fm.fileExists(atPath: canonicalInstalledAppPath) {
+        try fm.removeItem(atPath: canonicalInstalledAppPath)
+    }
+    let copyToDest = shellOutput("/bin/cp", ["-R", stageAppPath, canonicalInstalledAppPath])
+    guard copyToDest.status == 0 else {
+        throw CLIError.message("Failed to install Imo.app to \(canonicalInstalledAppPath): \(copyToDest.output)")
+    }
+    if geteuid() == 0 {
+        let chownDest = shellOutput("/usr/sbin/chown", ["-R", "root:wheel", canonicalInstalledAppPath])
+        guard chownDest.status == 0 else {
+            throw CLIError.message("Failed to chown \(canonicalInstalledAppPath): \(chownDest.output)")
+        }
+    }
+
+    touchBundleForTISCacheInvalidation(URL(fileURLWithPath: canonicalInstalledAppPath))
+    _ = runAsUser(user, lsregisterPath, ["-u", stageAppPath])
+    _ = shellOutput(lsregisterPath, ["-u", stageAppPath])
+    _ = shellOutput(lsregisterPath, ["-f", canonicalInstalledAppPath])
+    _ = runAsUser(user, lsregisterPath, ["-f", canonicalInstalledAppPath])
+
+    let newSignInfo = shellOutput("/usr/bin/codesign", ["-dvvv", canonicalInstalledAppPath]).output
+    let newCDHash = extractCDHash(from: newSignInfo)
+    if (oldSignInfo.contains("Signature=adhoc") || newSignInfo.contains("Signature=adhoc"))
+        && !oldCDHash.isEmpty
+        && oldCDHash != newCDHash
+    {
+        print("Ad-hoc signature changed (\(oldCDHash) -> \(newCDHash)); resetting stale Accessibility approval...")
+        _ = runAsUser(user, "/usr/bin/tccutil", ["reset", "Accessibility", appBundleID])
+    }
+
+    let selfCheck = runAsUser(user, "\(canonicalInstalledAppPath)/Contents/MacOS/Imo", ["--self-check"])
+    if !selfCheck.output.isEmpty {
+        print(selfCheck.output)
+    }
+    guard selfCheck.status == 0 else {
+        throw CLIError.message("Installed Imo.app self-check failed with status \(selfCheck.status)")
+    }
+
+    try (sourceFingerprint + "\n").write(
+        toFile: installedSourceFingerprintPath,
+        atomically: true,
+        encoding: .utf8
+    )
+
+    if user.uid != 0 && (user.guiActive || geteuid() == user.uid) {
+        _ = runAsUser(user, "/usr/bin/open", ["-g", canonicalInstalledAppPath])
+        Thread.sleep(forTimeInterval: 0.5)
+        try runRegisterForUser(
+            user,
+            selfExecPath: selfExecPath,
+            appPath: canonicalInstalledAppPath,
+            selectAfterEnable: selectAfterEnable
+        )
+    }
+}
+
 func main() -> Int32 {
     let args = Array(CommandLine.arguments.dropFirst())
     guard let command = args.first else {
-        print("Usage: ImoCtl <generate-icon|register|doctor|e2e-verify|dict> [args...]")
+        print("Usage: ImoCtl <generate-icon|install|register|doctor|e2e-verify|dict> [args...]")
         return 1
     }
 
@@ -1392,6 +1779,50 @@ func main() -> Int32 {
                 throw CLIError.message("Usage: ImoCtl generate-icon <output.tiff>")
             }
             try runGenerateIcon(outputPath: args[1])
+            return 0
+
+        case "install":
+            guard args.count >= 2 else {
+                throw CLIError.message("Usage: ImoCtl install <path-to-Imo.app> [--user <username>] [--select] [--dry-run]")
+            }
+            var sourcePath: String?
+            var explicitUser: String?
+            var shouldSelect = false
+            var explicitDryRun = false
+            var index = 1
+            while index < args.count {
+                switch args[index] {
+                case "--select":
+                    shouldSelect = true
+                case "--dry-run":
+                    explicitDryRun = true
+                case "--user":
+                    guard index + 1 < args.count else {
+                        throw CLIError.message("Missing username after --user")
+                    }
+                    index += 1
+                    explicitUser = args[index]
+                default:
+                    if args[index].hasPrefix("--") {
+                        throw CLIError.message("Unknown install option: \(args[index])")
+                    }
+                    if sourcePath == nil {
+                        sourcePath = args[index]
+                    } else {
+                        throw CLIError.message("Unexpected argument: \(args[index])")
+                    }
+                }
+                index += 1
+            }
+            guard let sourcePath else {
+                throw CLIError.message("Usage: ImoCtl install <path-to-Imo.app> [--user <username>] [--select] [--dry-run]")
+            }
+            try runInstall(
+                sourceAppPath: sourcePath,
+                explicitUser: explicitUser,
+                selectAfterEnable: shouldSelect,
+                explicitDryRun: explicitDryRun
+            )
             return 0
 
         case "register":

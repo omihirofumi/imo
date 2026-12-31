@@ -17,8 +17,6 @@ cleanup() {
   rm -rf "${APP_STAGE}" "${RELEASE_STAGE}"
   if [[ -d "/Library/Input Methods/Imo.app" ]]; then
     "${LSREGISTER}" -f "/Library/Input Methods/Imo.app" 2>/dev/null || true
-  elif [[ -d "${HOME}/Library/Input Methods/Imo.app" ]]; then
-    "${LSREGISTER}" -f "${HOME}/Library/Input Methods/Imo.app" 2>/dev/null || true
   fi
 }
 trap cleanup EXIT

@@ -40,7 +40,7 @@ public extension ConversionProviding {
 }
 
 public final class KanaKanjiConversionProvider: ConversionProviding {
-    public static let versionString = "Imo Version 0.3.1"
+    public static let versionString = "Imo Version 0.3.2"
     public static let defaultModelFilename = "zenz-v3.1-small.gguf"
     private static let defaultDictionaryBundleName = "AzooKeyKanaKanjiConverter_KanaKanjiConverterModuleWithDefaultDictionary.bundle"
 
