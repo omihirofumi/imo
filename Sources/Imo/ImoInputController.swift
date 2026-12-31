@@ -182,6 +182,7 @@ public final class ImoRuntimeEnvironment {
 @MainActor
 private final class ImoControllerState {
     private static let logger = Logger(subsystem: "io.github.omihirofumi.inputmethod.Imo", category: "controller")
+    private static let axQueryQueue = DispatchQueue(label: "io.github.omihirofumi.inputmethod.Imo.ax-query", qos: .userInteractive)
     private static var didPromptAccessibility = false
     private static let notFoundRange = NSRange(location: NSNotFound, length: NSNotFound)
 
@@ -189,6 +190,7 @@ private final class ImoControllerState {
     private var activeClient: (any IMKTextInput)?
     private var deleteTimeoutWorkItem: DispatchWorkItem?
     private var anchorRefreshWorkItems: [DispatchWorkItem] = []
+    private var pendingTerminalQueryID: UInt64 = 0
     private let candidatePanel: CandidatePanel
 
     init(
@@ -234,6 +236,7 @@ private final class ImoControllerState {
 
     func deactivate(client: (any IMKTextInput)?) {
         let resolvedClient = client ?? activeClient
+        cancelPendingTerminalQuery()
         cancelDeleteTimeout()
         cancelAnchorRefreshes()
         let output = engine.handle(.deactivate)
@@ -243,6 +246,7 @@ private final class ImoControllerState {
 
     func commitComposition(client: (any IMKTextInput)?) {
         let resolvedClient = client ?? activeClient
+        cancelPendingTerminalQuery()
         cancelDeleteTimeout()
         cancelAnchorRefreshes()
         let output = engine.handle(.commitComposition)
@@ -251,6 +255,7 @@ private final class ImoControllerState {
 
     func cancelComposition(client: (any IMKTextInput)?) {
         let resolvedClient = client ?? activeClient
+        cancelPendingTerminalQuery()
         cancelDeleteTimeout()
         cancelAnchorRefreshes()
         let output = engine.handle(.cancelComposition)
@@ -289,17 +294,13 @@ private final class ImoControllerState {
 
         let bundleID = client.bundleIdentifier()
         if ClientStrategy.isKnownTerminal(bundleIdentifier: bundleID) {
-            let precedingText = TerminalAccessibilityReader.queryPrecedingText(
-                bundleIdentifier: bundleID,
-                client: client,
-                maxUTF16Length: max(buffer.utf16Count + 16, 64)
-            )
             return ClientQueryContext(
                 bundleIdentifier: bundleID,
                 selectedRangeLocation: nil,
                 selectedRangeLength: 0,
-                precedingText: precedingText,
-                leftContext: ""
+                precedingText: nil,
+                leftContext: "",
+                deferTerminalPrecedingTextQuery: true
             )
         }
 
@@ -397,6 +398,42 @@ private final class ImoControllerState {
                 cancelAnchorRefreshes()
                 candidatePanel.hide()
 
+            case .queryTerminalPrecedingText(let bundleID, let maxUTF16Length):
+                pendingTerminalQueryID &+= 1
+                let queryID = pendingTerminalQueryID
+                scheduleDeleteTimeout()
+                let pid = TerminalAccessibilityReader.resolveClientPID(bundleIdentifier: bundleID)
+                let fallbackRect = resolveTerminalCursorRect(for: client)
+                let primaryHeight = NSScreen.screens.first?.frame.height
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.pendingTerminalQueryID == queryID else {
+                        return
+                    }
+                    guard let pid else {
+                        let out = self.engine.handle(.terminalPrecedingTextResolved(nil))
+                        self.applyEffects(out.effects, client: self.activeClient)
+                        return
+                    }
+                    Self.axQueryQueue.async { [weak self] in
+                        let precedingText = TerminalAccessibilityReader.queryPrecedingText(
+                            pid: pid,
+                            maxUTF16Length: maxUTF16Length,
+                            fallbackCursorRect: fallbackRect,
+                            primaryScreenHeight: primaryHeight
+                        )
+                        DispatchQueue.main.async { [weak self] in
+                            guard let self, self.pendingTerminalQueryID == queryID else {
+                                return
+                            }
+                            Self.logger.info(
+                                "Resolved terminal AX context (matched=\(precedingText != nil, privacy: .public), utf16=\(precedingText?.utf16.count ?? 0, privacy: .public))"
+                            )
+                            let out = self.engine.handle(.terminalPrecedingTextResolved(precedingText))
+                            self.applyEffects(out.effects, client: self.activeClient)
+                        }
+                    }
+                }
+
             case .postTerminalDeletes(let count, _):
                 Self.logger.info("Posting \(count) terminal delete events + F20 sentinel")
                 scheduleDeleteTimeout()
@@ -421,10 +458,32 @@ private final class ImoControllerState {
                 applyEffects(replayed.effects, client: client)
             }
         }
-        if case .deletingTerminalRomaji = engine.state {
+        switch engine.state {
+        case .resolvingTerminalPrecedingText, .deletingTerminalRomaji:
             return
+        default:
+            cancelPendingTerminalQuery()
+            cancelDeleteTimeout()
         }
-        cancelDeleteTimeout()
+    }
+
+    private func cancelPendingTerminalQuery() {
+        pendingTerminalQueryID &+= 1
+    }
+
+    private func resolveTerminalCursorRect(for client: (any IMKTextInput)?) -> NSRect? {
+        guard let client else { return nil }
+        var attrRect = NSRect.zero
+        _ = client.attributes(forCharacterIndex: 0, lineHeightRectangle: &attrRect)
+        if Self.hasResolvedScreenOrigin(attrRect) {
+            return attrRect
+        }
+        var actualRange = NSRange(location: NSNotFound, length: 0)
+        let first0 = client.firstRect(
+            forCharacterRange: NSRange(location: 0, length: 0),
+            actualRange: &actualRange
+        )
+        return Self.hasResolvedScreenOrigin(first0) ? first0 : nil
     }
 
     private func scheduleDeleteTimeout() {

@@ -1228,4 +1228,82 @@ struct InputSessionEngineTests {
         let sub2 = engine.handle(.controlJ)
         #expect(sub2.effects.contains(.setMarkedText(text: "▼たこ【Pull リクエスト】", replacementRange: nil)))
     }
+
+    @Test("Deferred terminal AX query trims placeholder-suffixed context, queues fast keys, and cleans up on timeout")
+    func deferredTerminalPrecedingTextResolution() {
+        let stub = StubConversionProvider()
+        stub.stubbedResults["aiue"] = ["あいうえ", "aiue"]
+        stub.stubbedHiragana["aiue"] = "あいうえ"
+
+        let engine = InputSessionEngine(
+            conversionProvider: stub,
+            queryClient: { _ in
+                ClientQueryContext(
+                    bundleIdentifier: "com.superlogical.rex",
+                    selectedRangeLocation: nil,
+                    selectedRangeLength: 0,
+                    precedingText: nil,
+                    leftContext: "",
+                    deferTerminalPrecedingTextQuery: true
+                )
+            },
+            isAccessibilityTrusted: { true }
+        )
+
+        for ch in "iaiue" {
+            _ = engine.handle(.character(ch, modifiers: []))
+        }
+        let trigger = engine.handle(.controlJ)
+        #expect(trigger.handled)
+        #expect(trigger.effects == [
+            .setMarkedText(text: InputSessionEngine.terminalPlaceholderMarkedText, replacementRange: nil),
+            .queryTerminalPrecedingText(bundleIdentifier: "com.superlogical.rex", maxUTF16Length: 64),
+        ])
+        guard case .resolvingTerminalPrecedingText = engine.state else {
+            Issue.record("Expected .resolvingTerminalPrecedingText after deferred terminal Ctrl+J")
+            return
+        }
+
+        let fastKey = engine.handle(.character("x", modifiers: []))
+        #expect(fastKey.handled)
+        #expect(fastKey.effects.isEmpty)
+
+        let resolved = engine.handle(.terminalPrecedingTextResolved("  aiue\(InputSessionEngine.terminalPlaceholderMarkedText)"))
+        #expect(resolved.handled)
+        #expect(resolved.effects == [.postTerminalDeletes(count: 5, romaji: "aiue")])
+
+        for _ in 0..<5 {
+            _ = engine.handle(.backspace)
+        }
+        let sentinel = engine.handle(.syntheticSentinel(keyUp: false))
+        #expect(sentinel.effects.contains(.setMarkedText(text: "あいうえ", replacementRange: nil)))
+        #expect(sentinel.effects.contains(.replayQueuedEvent(.character("x", modifiers: []))))
+
+        _ = engine.handle(.cancelComposition)
+        for ch in "iaiue" {
+            _ = engine.handle(.character(ch, modifiers: []))
+        }
+        _ = engine.handle(.controlJ)
+        let timeout = engine.handle(.terminalDeleteTimeout)
+        #expect(!timeout.handled)
+        #expect(timeout.effects == [
+            .setMarkedText(text: "", replacementRange: nil),
+            .stopConversion,
+            .hideCandidates,
+        ])
+        #expect(engine.state == .passthrough)
+
+        for ch in "iaiue" {
+            _ = engine.handle(.character(ch, modifiers: []))
+        }
+        _ = engine.handle(.controlJ)
+        let canceled = engine.handle(.cancelComposition)
+        #expect(!canceled.handled)
+        #expect(canceled.effects == [
+            .setMarkedText(text: "", replacementRange: nil),
+            .stopConversion,
+            .hideCandidates,
+        ])
+        #expect(engine.state == .passthrough)
+    }
 }

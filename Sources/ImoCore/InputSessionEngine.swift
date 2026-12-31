@@ -58,6 +58,7 @@ public enum ImoEvent: Sendable, Equatable {
     case commitComposition
     case cancelComposition
     case terminalDeleteTimeout
+    case terminalPrecedingTextResolved(String?)
 }
 
 public struct CandidateDisplayState: Sendable, Equatable {
@@ -108,6 +109,7 @@ public enum EngineEffect: Sendable, Equatable {
     case showCandidates(CandidateDisplayState)
     case showRegistration(RegistrationDisplayState)
     case hideCandidates
+    case queryTerminalPrecedingText(bundleIdentifier: String?, maxUTF16Length: Int)
     case postTerminalDeletes(count: Int, romaji: String)
     case requestAccessibilityPermission
     case commitLearning(selectedIndex: Int)
@@ -131,19 +133,22 @@ public struct ClientQueryContext: Sendable, Equatable {
     public let selectedRangeLength: Int
     public let precedingText: String?
     public let leftContext: String
+    public let deferTerminalPrecedingTextQuery: Bool
 
     public init(
         bundleIdentifier: String?,
         selectedRangeLocation: Int?,
         selectedRangeLength: Int,
         precedingText: String?,
-        leftContext: String
+        leftContext: String,
+        deferTerminalPrecedingTextQuery: Bool = false
     ) {
         self.bundleIdentifier = bundleIdentifier
         self.selectedRangeLocation = selectedRangeLocation
         self.selectedRangeLength = selectedRangeLength
         self.precedingText = precedingText
         self.leftContext = leftContext
+        self.deferTerminalPrecedingTextQuery = deferTerminalPrecedingTextQuery
     }
 }
 
@@ -311,6 +316,11 @@ public final class InputSessionEngine {
 
     public enum State: Sendable, Equatable {
         case passthrough
+        case resolvingTerminalPrecedingText(
+            bundleIdentifier: String?,
+            snapshotBuffer: RomajiBuffer,
+            pendingEvents: [ImoEvent]
+        )
         case deletingTerminalRomaji(
             clearingPlaceholder: Bool,
             remainingDeletes: Int,
@@ -355,6 +365,13 @@ public final class InputSessionEngine {
         switch state {
         case .passthrough:
             return handlePassthrough(event)
+        case .resolvingTerminalPrecedingText(let bundleIdentifier, let snapshotBuffer, let pendingEvents):
+            return handleResolvingTerminalPrecedingText(
+                event,
+                bundleIdentifier: bundleIdentifier,
+                snapshotBuffer: snapshotBuffer,
+                pendingEvents: pendingEvents
+            )
         case .deletingTerminalRomaji(let clearingPlaceholder, let remainingDeletes, let session, let pendingEvents):
             return handleDeletingTerminalRomaji(
                 event,
@@ -408,7 +425,7 @@ public final class InputSessionEngine {
             lastCommittedContext = ""
             return EngineOutput(handled: false)
 
-        case .syntheticDelete, .syntheticSentinel, .terminalDeleteTimeout:
+        case .syntheticDelete, .syntheticSentinel, .terminalDeleteTimeout, .terminalPrecedingTextResolved:
             return EngineOutput(handled: false)
         }
     }
@@ -419,6 +436,39 @@ public final class InputSessionEngine {
         }
 
         let context = queryClient(buffer)
+        if context.deferTerminalPrecedingTextQuery,
+           ClientStrategy.isKnownTerminal(bundleIdentifier: context.bundleIdentifier) || context.selectedRangeLocation == nil
+        {
+            guard isAccessibilityTrusted() else {
+                buffer.reset()
+                return EngineOutput(
+                    handled: true,
+                    effects: [
+                        .setMarkedText(text: "", replacementRange: nil),
+                        .requestAccessibilityPermission,
+                    ]
+                )
+            }
+            let snapshot = buffer
+            buffer.reset()
+            state = .resolvingTerminalPrecedingText(
+                bundleIdentifier: context.bundleIdentifier,
+                snapshotBuffer: snapshot,
+                pendingEvents: []
+            )
+            // Return immediately with a placeholder preedit so the client exits its synchronous IMKInputSession wait before AX Mach IPC runs.
+            return EngineOutput(
+                handled: true,
+                effects: [
+                    .setMarkedText(text: Self.terminalPlaceholderMarkedText, replacementRange: nil),
+                    .queryTerminalPrecedingText(
+                        bundleIdentifier: context.bundleIdentifier,
+                        maxUTF16Length: max(snapshot.utf16Count + 16, 64)
+                    ),
+                ]
+            )
+        }
+
         let strategy = ClientStrategy.decide(
             bundleIdentifier: context.bundleIdentifier,
             selectedRangeLocation: context.selectedRangeLocation,
@@ -493,6 +543,91 @@ public final class InputSessionEngine {
                     .postTerminalDeletes(count: deleteCount + 1, romaji: romaji),
                 ]
             )
+        }
+    }
+
+    private func handleResolvingTerminalPrecedingText(
+        _ event: ImoEvent,
+        bundleIdentifier: String?,
+        snapshotBuffer: RomajiBuffer,
+        pendingEvents: [ImoEvent]
+    ) -> EngineOutput {
+        switch event {
+        case .terminalPrecedingTextResolved(let rawPrecedingText):
+            let sanitized = rawPrecedingText.map { text -> String in
+                if text.hasSuffix(Self.terminalPlaceholderMarkedText) {
+                    return String(text.dropLast(Self.terminalPlaceholderMarkedText.count))
+                }
+                return text
+            }
+            let strategy = ClientStrategy.decide(
+                bundleIdentifier: bundleIdentifier,
+                selectedRangeLocation: nil,
+                selectedRangeLength: 0,
+                precedingText: sanitized,
+                buffer: snapshotBuffer
+            )
+            let deleteCount: Int
+            let romaji: String
+            switch strategy {
+            case .terminalBackspace(let count, let matchedRomaji):
+                deleteCount = count
+                romaji = matchedRomaji
+            case .nativeReplacement, .abortStaleBuffer:
+                deleteCount = snapshotBuffer.scalarCount
+                romaji = snapshotBuffer.text
+            }
+            let leftContext = String(lastCommittedContext.suffix(40))
+            let result = conversionProvider.convert(romaji: romaji, leftContext: leftContext)
+            let candidates = result.candidates.isEmpty ? [romaji] : result.candidates
+            let reading = result.hiragana.isEmpty ? romaji : result.hiragana
+            let session = ComposingSession(
+                originalRomaji: romaji,
+                readingHiragana: reading,
+                candidates: candidates,
+                selectedIndex: 0,
+                replacementRange: nil,
+                baseLeftContext: leftContext
+            )
+            state = .deletingTerminalRomaji(
+                clearingPlaceholder: true,
+                remainingDeletes: deleteCount,
+                session: session,
+                pendingEvents: pendingEvents
+            )
+            return EngineOutput(
+                handled: true,
+                effects: [
+                    .postTerminalDeletes(count: deleteCount + 1, romaji: romaji),
+                ]
+            )
+
+        case .terminalDeleteTimeout, .deactivate, .commitComposition, .cancelComposition:
+            state = .passthrough
+            buffer.reset()
+            lastCommittedContext = ""
+            conversionProvider.stopComposition()
+            return EngineOutput(
+                handled: false,
+                effects: [
+                    .setMarkedText(text: "", replacementRange: nil),
+                    .stopConversion,
+                    .hideCandidates,
+                ]
+            )
+
+        case .activate, .mouseDown, .syntheticDelete, .syntheticSentinel:
+            return EngineOutput(handled: false)
+
+        default:
+            var updatedQueue = pendingEvents
+            updatedQueue.append(event)
+            state = .resolvingTerminalPrecedingText(
+                bundleIdentifier: bundleIdentifier,
+                snapshotBuffer: snapshotBuffer,
+                pendingEvents: updatedQueue
+            )
+            return EngineOutput(handled: true)
         }
     }
 
@@ -598,7 +733,7 @@ public final class InputSessionEngine {
             }
             return EngineOutput(handled: false, effects: effects)
 
-        case .activate, .mouseDown:
+        case .activate, .mouseDown, .terminalPrecedingTextResolved:
             return EngineOutput(handled: false)
 
         default:
@@ -856,7 +991,7 @@ public final class InputSessionEngine {
         case .navigationOrDelete, .otherModifiedKey, .controlH, .commandV:
             return commitAndPassthrough(session)
 
-        case .activate, .syntheticDelete, .syntheticSentinel, .terminalDeleteTimeout:
+        case .activate, .syntheticDelete, .syntheticSentinel, .terminalDeleteTimeout, .terminalPrecedingTextResolved:
             return EngineOutput(handled: false)
         }
     }
@@ -1120,7 +1255,7 @@ public final class InputSessionEngine {
             state = .passthrough
             return EngineOutput(handled: false, effects: [.stopConversion, .hideCandidates])
 
-        case .activate, .syntheticDelete, .syntheticSentinel, .terminalDeleteTimeout:
+        case .activate, .syntheticDelete, .syntheticSentinel, .terminalDeleteTimeout, .terminalPrecedingTextResolved:
             return EngineOutput(handled: false)
 
         default:
@@ -1315,7 +1450,8 @@ public final class InputSessionEngine {
     private static func bypassesSecureInputGuard(_ event: ImoEvent) -> Bool {
         switch event {
         case .activate, .deactivate, .commitComposition, .cancelComposition,
-             .syntheticDelete, .syntheticSentinel, .terminalDeleteTimeout:
+             .syntheticDelete, .syntheticSentinel, .terminalDeleteTimeout,
+             .terminalPrecedingTextResolved:
             return true
         default:
             return false
@@ -1328,6 +1464,17 @@ public final class InputSessionEngine {
         switch state {
         case .passthrough:
             return EngineOutput(handled: false)
+        case .resolvingTerminalPrecedingText:
+            state = .passthrough
+            conversionProvider.stopComposition()
+            return EngineOutput(
+                handled: false,
+                effects: [
+                    .setMarkedText(text: "", replacementRange: nil),
+                    .stopConversion,
+                    .hideCandidates,
+                ]
+            )
         case .deletingTerminalRomaji(let clearingPlaceholder, _, _, _):
             state = .passthrough
             conversionProvider.stopComposition()

@@ -1,21 +1,31 @@
 import AppKit
 import ApplicationServices
 import Foundation
-import InputMethodKit
 
-@MainActor
 enum TerminalAccessibilityReader {
-    private static let messagingTimeoutSeconds: Float = 0.05
+    private static let messagingTimeoutSeconds: Float = 0.04
 
-    static func queryPrecedingText(
-        bundleIdentifier: String?,
-        client: any IMKTextInput,
-        maxUTF16Length: Int
-    ) -> String? {
-        guard TerminalEventPoster.isAccessibilityTrusted(), maxUTF16Length > 0 else {
+    @MainActor
+    static func resolveClientPID(bundleIdentifier: String?) -> pid_t? {
+        if let frontmost = NSWorkspace.shared.frontmostApplication {
+            if bundleIdentifier == nil || frontmost.bundleIdentifier == bundleIdentifier {
+                return frontmost.processIdentifier
+            }
+        }
+        guard let bundleIdentifier else {
             return nil
         }
-        guard let pid = resolveClientPID(bundleIdentifier: bundleIdentifier) else {
+        let matching = NSRunningApplication.runningApplications(withBundleIdentifier: bundleIdentifier)
+        return (matching.first(where: \.isActive) ?? matching.first)?.processIdentifier
+    }
+
+    static func queryPrecedingText(
+        pid: pid_t,
+        maxUTF16Length: Int,
+        fallbackCursorRect: NSRect?,
+        primaryScreenHeight: CGFloat?
+    ) -> String? {
+        guard TerminalEventPoster.isAccessibilityTrusted(), maxUTF16Length > 0 else {
             return nil
         }
 
@@ -23,11 +33,20 @@ enum TerminalAccessibilityReader {
         AXUIElementSetMessagingTimeout(appElement, messagingTimeoutSeconds)
 
         var rawFocused: CFTypeRef?
-        let focusedStatus = AXUIElementCopyAttributeValue(
+        var focusedStatus = AXUIElementCopyAttributeValue(
             appElement,
             kAXFocusedUIElementAttribute as CFString,
             &rawFocused
         )
+        if focusedStatus == .cannotComplete {
+            Thread.sleep(forTimeInterval: 0.002)
+            rawFocused = nil
+            focusedStatus = AXUIElementCopyAttributeValue(
+                appElement,
+                kAXFocusedUIElementAttribute as CFString,
+                &rawFocused
+            )
+        }
         guard focusedStatus == .success,
               let rawFocused,
               CFGetTypeID(rawFocused) == AXUIElementGetTypeID()
@@ -48,15 +67,11 @@ enum TerminalAccessibilityReader {
             }
         }
 
-        var actualRange = NSRange(location: NSNotFound, length: 0)
-        let cursorRect = client.firstRect(
-            forCharacterRange: NSRange(location: 0, length: 0),
-            actualRange: &actualRange
-        )
-        guard isUsableCursorRect(cursorRect), cursorRect.minX > 2.0 else {
-            return nil
-        }
-        guard let primaryHeight = NSScreen.screens.first?.frame.height else {
+        guard let cursorRect = fallbackCursorRect,
+              isUsableCursorRect(cursorRect),
+              cursorRect.minX > 2.0,
+              let primaryHeight = primaryScreenHeight
+        else {
             return nil
         }
 
@@ -99,19 +114,6 @@ enum TerminalAccessibilityReader {
         let readLength = min(endOffset, maxUTF16Length)
         let range = CFRange(location: endOffset - readLength, length: readLength)
         return stringForRange(focusedElement, range: range)
-    }
-
-    private static func resolveClientPID(bundleIdentifier: String?) -> pid_t? {
-        if let frontmost = NSWorkspace.shared.frontmostApplication {
-            if bundleIdentifier == nil || frontmost.bundleIdentifier == bundleIdentifier {
-                return frontmost.processIdentifier
-            }
-        }
-        guard let bundleIdentifier else {
-            return nil
-        }
-        let matching = NSRunningApplication.runningApplications(withBundleIdentifier: bundleIdentifier)
-        return (matching.first(where: \.isActive) ?? matching.first)?.processIdentifier
     }
 
     private static func copySelectedTextRange(_ element: AXUIElement) -> CFRange? {

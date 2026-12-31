@@ -14,10 +14,11 @@
 
 ## 状態機械
 
-`InputSessionEngine` は 4 つの状態で動作する。
+`InputSessionEngine` は 5 つの状態で動作する。
 
 - `.passthrough`: 全キーを `handled: false` でアプリへ素通しし、対象 ASCII 文字（`a-z`, `A-Z`, `0-9` 等）だけ `RomajiBuffer` に記録する。`activateServer` 時は `com.apple.keylayout.ABC` を指定して US 配列入力を固定する。`IsSecureEventInputEnabled()` が `true` の間は（ライフサイクルイベントと合成センチネルを除き）バッファを記録・保持せず即座に `handled: false` で素通しし、進行中の変換状態も破棄する。
-- `.deletingTerminalRomaji`: `Ctrl + J` 直後にプレースホルダーの未確定文字列（`\u{200B}`）を設定して Ghostty / Rex の `0x0A` 漏洩を防ぎつつ、`N + 1` 個の合成削除と `kVK_F20` センチネルの完了を待つ状態。先頭 1 個目の削除でプレースホルダーを消去し、残り `N` 個を PTY へ通す。余分な打鍵はキューに退避し、センチネル受信後に未確定表示を出してから順再生する。250ms タイムアウト時は、プレースホルダー消去と `N` 個の削除がすべて終わっていれば未確定表示へ進み、未完了なら（必要ならプレースホルダーも消去して）`.passthrough` へ安全に復帰する。
+- `.resolvingTerminalPrecedingText`: ターミナルでの `Ctrl + J` 直後にプレースホルダー（`\u{200B}`）だけを設定して即座に `handle(_:client:)` から `true` を返し、クライアントの `IMKInputSession` 同期 XPC 待ちを解放した状態で、バックグラウンドキュー上の `AXUIElement` 応答を待つ状態。待機中の打鍵はキューに退避し、取得結果（末尾の `\u{200B}` を除去済み）でバッファを切り詰めてから `.deletingTerminalRomaji` へ遷移する。
+- `.deletingTerminalRomaji`: `N + 1` 個の合成削除と `kVK_F20` センチネルの完了を待つ状態。先頭 1 個目の削除でプレースホルダーを消去し、残り `N` 個を PTY へ通す。余分な打鍵はキューに退避し、センチネル受信後に未確定表示を出してから順再生する。250ms タイムアウト時は、プレースホルダー消去と `N` 個の削除がすべて終わっていれば未確定表示へ進み、未完了なら（必要ならプレースホルダーも消去して）`.passthrough` へ安全に復帰する。
 - `.composing`: 候補選択中。`literalPrefix` / `lockedClauses` / `activeSpan` / `remainingKana` の 4 区間で保持し、追加の合成 Backspace なしで範囲伸縮（`Shift + ←/→` / `Ctrl + B/F`）、文節移動（`←/→`）、左端英字の切り離し（`Option + ←/→`）、macOS 標準順の文字種切替（`Ctrl + J` / `K` / `L` / `;` / `'`、`F6`–`F10`）を行う。複数セグメント時は `activeSpan` を太下線（`NSUnderlineStyle.thick`）、他を細下線として描画し、アンカー位置を注目文節へ追従させる。末尾候補の次へ進むか `Ctrl + R` を押すと `.registering` へ移る。
 - `.registering`: SKK 方式のインライン辞書登録中。クライアントのフォーカスを奪わない非アクティブ `CandidatePanel` と `▼<よみ>【<単語>】` の未確定表示で入力を受け、英大文字・空白・記号・`Cmd + V` ペースト・末尾ローマ字に対する再帰的な `Ctrl + J` かな漢字変換を処理する。`Enter` / `Ctrl + M` で `UserDictionaryStore` へ保存して即座に確定挿入し、`Esc` / `Ctrl + [` / `Ctrl + G` または空入力での `Enter` で元の `.composing` へ戻る。
 
@@ -33,12 +34,12 @@
 
 既知のターミナル（Ghostty, Terminal.app, iTerm2, kitty, Alacritty, WezTerm, Hyper, Warp, Rex）および `selectedRange()` を取得できないアプリでは、PTY の入出力順序を保つために以下を行う。
 
-1. アクセシビリティ権限が有効な場合、`TerminalAccessibilityReader` が `kAXSelectedTextRangeAttribute`（未選択時のキャレット位置）または `firstRect(forCharacterRange:)` + `kAXRangeForPositionParameterizedAttribute` を用いてカーソル直前のターミナル文字列を取得する（タイムアウト 50ms）。画面上の直前文字列と一致する最長のバッファ末尾だけを削除対象・変換対象に切り詰め、Helix / Vim などで画面に描かれなかったコマンドキー（例: `i` + `aieo` -> `aieo`）を除外する。取得できない場合や一致しない場合はバッファ全体にフォールバックし、ターミナルでは `.abortStaleBuffer` を返さない。
-2. `Ctrl + J` 受信と同時に `\u{200B}` のプレースホルダーを `setMarkedText` で設定し、Ghostty / Rex に未確定入力中と認識させて `0x0A` の PTY 送信を防ぐ（下線スタイルは付けない）。アクセシビリティ未許可時は空文字列の `setMarkedText` で同じく `0x0A` を抑止しつつ権限を要求する。
+1. `Ctrl + J` 受信と同時に `\u{200B}` のプレースホルダーを `setMarkedText` で設定し、Ghostty / Rex に未確定入力中と認識させて `0x0A` の PTY 送信を防ぎつつ、即座に `handle(_:client:)` から `true` を返す（下線スタイルは付けない）。アクセシビリティ未許可時は空文字列の `setMarkedText` で同じく `0x0A` を抑止しつつ権限を要求する。
+2. クライアントのメインスレッドが `IMKInputSession` の同期 XPC 待ちから抜けた直後の `DispatchQueue.main.async` + バックグラウンドキューで、`TerminalAccessibilityReader` が `kAXSelectedTextRangeAttribute`（未選択時のキャレット位置）または `attributes(forCharacterIndex:lineHeightRectangle:)` 優先の座標 + `kAXRangeForPositionParameterizedAttribute` を用いてカーソル直前のターミナル文字列を取得する（タイムアウト 40ms、`kAXErrorCannotComplete` 時は 2ms 待って 1 回再試行）。末尾の `\u{200B}` を除いた画面文字列と一致する最長のバッファ末尾だけを削除対象・変換対象に切り詰め、Helix / Vim などで画面に描かれなかったコマンドキー（例: `i` + `aiue` -> `aiue`）を除外する。取得できない場合や一致しない場合はバッファ全体にフォールバックし、ターミナルでは `.abortStaleBuffer` を返さない。
 3. 送信するローマ字文字数 + 1 個の `kVK_Delete`（51）と末尾の `kVK_F20`（90）センチネルを、`.cgSessionEventTap` 経由で FIFO 送出する。
 4. 合成イベントは単一の `CGEventSource(stateID: .privateState)` を再利用して `flags = []` で生成し、物理 `Control` キーの混入と `SLSEventSourceCreate` 共有メモリページのリークを防ぐ。
 5. macOS の `IMKClient_Modern` は XPC 境界で `CGEventField.eventSourceUserData` を落とすため、センチネルは `keyCode == 90` で先に検出し、`.deletingTerminalRomaji` 中の先頭 1 個目の削除で `\u{200B}` を消去（`handled: true`）し、続く `N` 個の通常 `.backspace` を PTY への合成削除として通す。
-6. センチネル受信後に `setMarkedText` と候補表示を行い、待機中に溜まったキーを再生する。プレースホルダー消去前の `.setMarkedText(text: "")` でタイムアウトを解除せず、`.deletingTerminalRomaji` から離脱するときだけ解除する。
+6. センチネル受信後に `setMarkedText` と候補表示を行い、待機中に溜まったキーを再生する。プレースホルダー消去前の `.setMarkedText(text: "")` でタイムアウトを解除せず、`.resolvingTerminalPrecedingText` / `.deletingTerminalRomaji` から離脱するときだけ解除する。
 
 ## `libghostty` の自動確定対応
 

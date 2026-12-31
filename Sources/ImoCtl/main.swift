@@ -1306,33 +1306,76 @@ private func verifyUppercaseAndHelixSuffixE2E(provider: KanaKanjiConversionProvi
                 bundleIdentifier: SimulatedRexClient.Mode.rexHandleEvent.bundleIdentifier,
                 selectedRangeLocation: nil,
                 selectedRangeLength: 0,
-                precedingText: client.remoteLine,
-                leftContext: ""
+                precedingText: nil,
+                leftContext: "",
+                deferTerminalPrecedingTextQuery: true
             )
         },
         isAccessibilityTrusted: { true }
     )
+    func applyHelix(_ effects: [EngineEffect]) {
+        for effect in effects {
+            switch effect {
+            case .setMarkedText(let text, _):
+                client.setMarkedText(
+                    text,
+                    selectedRange: NSRange(location: text.utf16.count, length: 0),
+                    replacementRange: NSRange(location: NSNotFound, length: 0)
+                )
+            case .insertText(let text):
+                client.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
+            default:
+                break
+            }
+        }
+    }
     var postedDeleteCount = 0
     _ = helixEngine.handle(.character("i", modifiers: []))
-    for ch in "aieo" {
+    for ch in "aiue" {
         client.beginEvent()
         let out = helixEngine.handle(.character(ch, modifiers: []))
+        applyHelix(out.effects)
         client.finishEvent(handled: out.handled, fallbackText: String(ch))
     }
+    client.beginEvent()
     let helixTrigger = helixEngine.handle(.controlJ)
-    for effect in helixTrigger.effects {
+    applyHelix(helixTrigger.effects)
+    client.finishEvent(handled: helixTrigger.handled, isControlOnly: true, fallbackText: "\n")
+    guard client.marked == InputSessionEngine.terminalPlaceholderMarkedText,
+          !client.ptyEvents.contains("KEY:\n")
+    else {
+        throw CLIError.message("Helix deferred Ctrl+J must set placeholder and suppress newline: marked='\(client.marked)' events=\(client.ptyEvents)")
+    }
+    let helixResolved = helixEngine.handle(.terminalPrecedingTextResolved(client.remoteLine))
+    for effect in helixResolved.effects {
         if case .postTerminalDeletes(let count, let romaji) = effect {
             postedDeleteCount = count
-            guard romaji == "aieo" else {
-                throw CLIError.message("Helix suffix E2E expected trimmed romaji 'aieo', got '\(romaji)'")
+            guard romaji == "aiue" else {
+                throw CLIError.message("Helix suffix E2E expected trimmed romaji 'aiue', got '\(romaji)'")
             }
         }
     }
     guard postedDeleteCount == 5 else {
         throw CLIError.message("Helix suffix E2E expected 5 posted deletes (4 + placeholder), got \(postedDeleteCount)")
     }
-    _ = helixEngine.handle(.cancelComposition)
-    print("[OK] Uppercase, Secure Input & Helix suffix E2E: PRwo->PRを, aioeJ+BS->aioe, secure passthrough, iaieo->4 deletes")
+    for _ in 0..<postedDeleteCount {
+        client.beginEvent()
+        let out = helixEngine.handle(.backspace)
+        applyHelix(out.effects)
+        client.finishEvent(handled: out.handled, isDelete: true)
+    }
+    client.beginEvent()
+    let helixSentinel = helixEngine.handle(.syntheticSentinel(keyUp: false))
+    applyHelix(helixSentinel.effects)
+    client.finishEvent(handled: helixSentinel.handled)
+    client.beginEvent()
+    let helixCommit = helixEngine.handle(.returnKey)
+    applyHelix(helixCommit.effects)
+    client.finishEvent(handled: helixCommit.handled)
+    guard client.remoteLine == "あいうえ" else {
+        throw CLIError.message("Helix suffix E2E expected 'あいうえ', got '\(client.remoteLine)'")
+    }
+    print("[OK] Uppercase, Secure Input & Helix suffix E2E: PRwo->PRを, aioeJ+BS->aioe, secure passthrough, deferred iaiue->あいうえ (4 deletes)")
 }
 
 func main() -> Int32 {
