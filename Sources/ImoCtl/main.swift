@@ -324,8 +324,9 @@ func shellOutput(_ executable: String, _ arguments: [String]) -> (status: Int32,
     process.standardError = pipe
     do {
         try process.run()
-        process.waitUntilExit()
+        try? pipe.fileHandleForWriting.close()
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
         let output = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return (process.terminationStatus, output)
     } catch {
